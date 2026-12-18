@@ -21,4 +21,4 @@ Replace path/to/code/main.py with the actual path to main.py on your machine.
 
 Each .in file is a self-contained configuration for one example system — edit a copy of it if you want to change parameters, rather than modifying the original.
 
-You can also find LipiDeA on GitHub at: https://github.com/arvin-nazari/Lipid-Defect-Analyzer-LipiDeA-
+You can also find LipiDeA on GitHub at: https://github.com/arvin-nazari/Lipid-Defect-Analyzer-LipiDeA
