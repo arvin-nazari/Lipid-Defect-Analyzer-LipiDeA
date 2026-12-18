@@ -228,7 +228,7 @@ then write that group as a PDB:
 
 ```bash
 gmx select -s topol.tpr -select 'not resname W ION' -on index.ndx
-echo 0 | gmx trjconv -f wrapped.xtc -s topol.tpr -n index.ndx -o input/traj.pdb
+echo 0 | gmx trjconv -f wrapped.xtc -s topol.tpr -n index.ndx -o traj.pdb
 ```
 
 `echo 0` answers the prompt for the output group (group 0 is the only group in
@@ -245,7 +245,7 @@ mol addfile wrapped.xtc waitfor all
 animate delete beg 0 end 0 [molinfo top]            ;# drop the frame read from system.gro
 set sel [atomselect top "not resname W ION"]
 
-set out [open input/traj.pdb w]
+set out [open traj.pdb w]
 set n [molinfo top get numframes]
 for {set i 0} {$i < $n} {incr i} {
     # One frame per write: CRYST1 (this frame's box), atoms, END
