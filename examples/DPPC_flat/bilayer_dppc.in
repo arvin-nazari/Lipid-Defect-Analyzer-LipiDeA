@@ -14,7 +14,7 @@ resume_from: 1                  # Step to start from: a <number>. Resumes from t
                                 # Default: 1.
 
 # ---------- Step 1: atom CSV [required unless noted] ----------
-input: dppc_buckle.pdb          # Name for a multi-frame PDB file.
+input: dppc_flat.pdb          # Name for a multi-frame PDB file.
 neutral:                        # Residue names for neutral lipids.
                                 # Enter multiple residue names separated by commas.
                                 # Leave it empty means no neutral lipids selected.

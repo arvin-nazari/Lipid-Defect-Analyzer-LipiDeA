@@ -8,15 +8,17 @@ DOI: https://doi.org/10.5281/zenodo.23020457
 
 Requirements
 
-Before running an example, install the code's dependencies — see the main README in the LipiDeA_v1.0/ directory for the full list and setup instructions.
+Before running an example, install the code's dependencies — see the main README file in the code/ folder for the full list and setup instructions.
 
 Running an example
 
 From any of the example folders, call main.py and pass the input file for the system you want to run:
 
-python path/to/code/main.py LD.in
-python path/to/code/main.py DPPC_bilayer.in
+python path/to/code/main.py LD.in               (DAG050, TAG025)
+python path/to/code/main.py bilayer_dppc.in     (DPPC_flat, DPPC_buckle)
 
 Replace path/to/code/main.py with the actual path to main.py on your machine.
 
 Each .in file is a self-contained configuration for one example system — edit a copy of it if you want to change parameters, rather than modifying the original.
+
+You can also find LipiDeA on GitHub at: https://github.com/arvin-nazari/Lipid-Defect-Analyzer-LipiDeA-

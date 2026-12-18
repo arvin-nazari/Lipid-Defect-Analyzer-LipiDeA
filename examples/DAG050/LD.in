@@ -94,7 +94,7 @@ curvature_full_mesh: on         # on (default): write full-leaflet curvature hea
 curvature_defect_mesh: on       # on (default): write defect-cluster curvature heatmap PLYs.
                                 # off:          skip PLY writing (CSV is still written).
 
-curvature_frames: 1990-2000     # [optional] Inclusive start-end frame range for PLY writing.
+curvature_frames:               # [optional] Inclusive start-end frame range for PLY writing.
                                 #            Empty = all frames. CSV is always complete.
 
 
