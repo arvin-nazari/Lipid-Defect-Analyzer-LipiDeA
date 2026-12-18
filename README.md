@@ -21,7 +21,7 @@ LipiDeA (Lipid Defect Analyzer) is an open-source Python tool for identifying an
 - [3 How LipiDeA works](#3-how-lipidea-works)
   - [3.1 Pipeline overview](#31-pipeline-overview) · [3.2 What each step does](#32-what-each-step-does)
 - [4 Preparing the input PDB](#4-preparing-the-input-pdb)
-  - [4.1 What the file must look like](#41-what-the-file-must-look-like) · [4.2 Box size per frame](#42-box-size-per-frame) · [4.3 Writing the PDB with GROMACS](#43-writing-the-pdb-with-gromacs-recommended) · [4.4 Writing the PDB with VMD](#44-writing-the-pdb-with-vmd) · [4.5 Checking the file](#45-checking-the-file)
+  - [4.1 What the file must look like](#41-what-the-file-must-look-like) · [4.2 Box size per frame](#42-box-size-per-frame) · [4.3 Writing the PDB with GROMACS](#43-writing-the-pdb-with-gromacs) · [4.4 Writing the PDB with VMD](#44-writing-the-pdb-with-vmd-recommended) · [4.5 Checking the file](#45-checking-the-file)
 - [5 Settings: `input.in`](#5-settings-inputin)
   - [5.1 How `input.in` is read](#51-how-inputin-is-read) · [5.2 Global](#52-global-settings) · [5.3 Step 1](#53-step-1-atom-csv) · [5.4 Step 3](#54-step-3-mesh-generation) · [5.5 Step 4](#55-step-4-defect-finding) · [5.6 Step 7.1](#56-step-71-fitting-and-analysis) · [5.7 Step 7.2](#57-step-72-layer-classification) · [5.8 Step 7.3](#58-step-73-curvature)
 - [6 Running LipiDeA](#6-running-lipidea)
@@ -218,10 +218,10 @@ changes: usually the last 2,000 frames of a production run are a good
 choice.
 
 When frames have no `CRYST1`, their box is estimated. It will be less accurate and might create seams in between the tiled boxes.
-Check the first few tiled frames in `pdb_files` and if there is a problem, provide the `CRYST1` information for each frame in `box_info.csv` or follow one of the following
+Check the first few tiled frames in `pdb_files` and if there is a problem, provide the `CRYST1` information for each frame in `results/box_size.csv` or follow one of the following
 methods.
 
-### 4.3 Writing the PDB with GROMACS (recommended)
+### 4.3 Writing the PDB with GROMACS 
 
 Start from the wrapped trajectory. Make an index group without water and ions,
 then write that group as a PDB:
@@ -235,7 +235,7 @@ echo 0 | gmx trjconv -f wrapped.xtc -s topol.tpr -n index.ndx -o input/traj.pdb
 `index.ndx`). GROMACS writes each frame as `CRYST1`, `MODEL`, the atoms,
 `TER` and `ENDMDL`.
 
-### 4.4 Writing the PDB with VMD
+### 4.4 Writing the PDB with VMD (recommended)
 
 Start from the wrapped trajectory. The following example tcl script (`write_pdb.tcl`) helps to prepare an input trajectory with box size listed at `CRYST1`.
 
