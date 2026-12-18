@@ -34,7 +34,8 @@ LipiDeA (Lipid Defect Analyzer) is an open-source Python tool for identifying an
   - [9.1 Programs to use](#91-programs-to-use) · [9.2 How to look at one frame with its meshes](#92-how-to-look-at-one-frame-with-its-meshes)
 - [10 Troubleshooting](#10-troubleshooting)
   - [10.1 When a run stops](#101-when-a-run-stops) · [10.2 What the report title means](#102-what-the-report-title-means) · [10.3 Common problems](#103-common-problems) · [10.4 Reporting a problem](#104-reporting-a-problem)
-- [11 Authors](#11-authors)
+- [11 Useful links](#11-useful-links)
+- [12 Authors](#12-authors)
 
 ---
 
@@ -758,6 +759,15 @@ step, and the full traceback. **Users are welcome to report issues through the L
 
 ---
 
-## 11 Authors
+## 11 Useful links
+
+- **GitHub repository:** <https://github.com/arvin-nazari/Lipid-Defect-Analyzer-LipiDeA>
+- **Software and examples:** [https://doi.org/10.5281/zenodo.25396311](https://doi.org/10.5281/zenodo.25396311)
+- **Full trajectories from the manuscript:** [https://doi.org/10.5281/zenodo.23020457](https://doi.org/10.5281/zenodo.23020457)
+- **Four additional systems with results:** [https://doi.org/10.5281/zenodo.25393683](https://doi.org/10.5281/zenodo.25393683)
+
+---
+
+## 12 Authors
 
 Arvin Nazari (arvin.nazari@wayne.edu) and Yu-ming M. Huang (ymhuang@wayne.edu)
