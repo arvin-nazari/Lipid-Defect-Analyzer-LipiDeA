@@ -2,10 +2,11 @@
 
 Called exclusively from main.py's main(), which drives the whole run:
     if should_run_step(N, resume_from_step): run_stepN_...(...)
-for N in 1..9, plus run_post_pipeline_cleanup() and write_step_timings_txt()
-at the end. This file owns no step's actual algorithm -- each run_stepN_*
-function is a thin layer that reads prep.in config, prints a step header,
-and calls into the real implementation living in lib/prep.py, lib/mesh.py,
+for N in 1..9, plus run_post_pipeline_cleanup() at the end (the per-step
+performance summary is lib/performance.py). This file owns no step's actual
+algorithm -- each run_stepN_* function is a thin layer that reads input.in
+config, prints a step header, and calls into the real implementation
+living in lib/prep.py, lib/mesh.py,
 lib/defects.py, lib/cleanup.py, lib/analysis.py, lib/classify.py, or
 lib/curvature.py.
 
@@ -29,7 +30,7 @@ configure_pipeline_helpers, called once at the start of main.py's main().
 
 from pathlib import Path
 from types import SimpleNamespace
-from collections import defaultdict
+from collections import Counter, defaultdict
 import logging
 import os
 import shutil
@@ -49,10 +50,11 @@ from . import analysis as analysis_tools
 from . import classify as classify_tools
 from . import curvature as curvature_tools
 from . import progress
+from . import diagnostics
 
 
 def apply_user_config_overrides(cfg):
-    """Read the small set of user-facing options from prep.in that override a main.py default.
+    """Read the small set of user-facing options from input.in that override a main.py default.
 
     Only two exist: triangle_kd_tree (Step 4's DEFECT_TRI_K) and cpu_workers/
     workers (CPU_WORKERS, used across Steps 2/5/6/8/9). Called once by
@@ -92,7 +94,7 @@ def configure_pipeline_helpers(settings):
 def _strip_optional_quotes(value):
     """Remove one matching pair of surrounding quotes from a config value.
 
-    Lets a prep.in value be written either bare or quoted
+    Lets a input.in value be written either bare or quoted
     (custom_ff: input/forcefield vs custom_ff: "input/forcefield") without
     the quote characters leaking into the parsed value.
     """
@@ -112,16 +114,21 @@ def _selection_list(value):
     return [x for x in items if x]
 
 
-def build_leaflet_select(res_name_value, atom_name_value):
-    """Build the LeafletFinder MDAnalysis selection string from prep.in's res_name and atom_name.
+def build_leaflet_select(res_name_value, atom_name_value, ignored_pairs=None):
+    """Build the LeafletFinder MDAnalysis selection string from input.in's res_name and atom_name.
 
     e.g. res_name="POPC,DOPE,SAPI", atom_name="GL2" ->
          "(resname POPC DOPE SAPI) and name GL2"
 
-    Raises ValueError if either input parses to an empty list -- an empty
-    LeafletFinder selection would match zero atoms and fail confusingly
-    much later, inside mesh.py's leaflet_positions_from_pdb, rather than
-    here with a clear cause.
+    Any selected (resname, atom_name) pair flagged "i" in atom_info.csv is
+    excluded explicitly, e.g. "... and not ((resname DOPE and name GL2))",
+    so LeafletFinder ignores it even on prepared frames written before the
+    pair was flagged.
+
+    Raises ValueError if either input parses to an empty list, or if every
+    selected pair is ignored -- an empty LeafletFinder selection would match
+    zero atoms and fail confusingly much later, inside mesh.py's
+    leaflet_positions_from_pdb, rather than here with a clear cause.
     """
     res_names = _selection_list(res_name_value)
     atom_names = _selection_list(atom_name_value)
@@ -131,7 +138,20 @@ def build_leaflet_select(res_name_value, atom_name_value):
     if not atom_names:
         raise ValueError("atom_name must contain at least one atom/bead name for LeafletFinder.")
 
-    return f"(resname {' '.join(res_names)}) and name {' '.join(atom_names)}"
+    select = f"(resname {' '.join(res_names)}) and name {' '.join(atom_names)}"
+
+    selected_pairs = {(res, name) for res in res_names for name in atom_names}
+    excluded = sorted(selected_pairs & set(ignored_pairs or ()))
+    if not excluded:
+        return select
+    if len(excluded) == len(selected_pairs):
+        raise ValueError(
+            f"Every res_name/atom_name pair selected for LeafletFinder is flagged "
+            f"'{IGNORE_FLAG}' in atom_info.csv: {format_ignored_pairs(excluded)}"
+        )
+
+    clauses = " or ".join(f"(resname {res} and name {name})" for res, name in excluded)
+    return f"{select} and not ({clauses})"
 
 
 
@@ -142,14 +162,14 @@ def parse_arguments(cfg, config_dir, prepared_input_dir):
 
     input on the returned namespace is the prepared/cut PDB folder Step 2
     produced (prepared_input_dir), not the original multi-frame trajectory
-    PDB the user gave as prep.in's `input` key -- easy to confuse since both
+    PDB the user gave as input.in's `input` key -- easy to confuse since both
     are called "input" in different contexts.
     """
     mesh_input = Path(prepared_input_dir)
 
     atom_name_value = _strip_optional_quotes(get_value(cfg, "atom_name", default="GL2"))
     res_name_value = _strip_optional_quotes(get_value(cfg, "res_name", default="POPC,DOPE,SAPI"))
-    leaflet_select_value = build_leaflet_select(res_name_value, atom_name_value)
+    leaflet_select_value = build_leaflet_select(res_name_value, atom_name_value, load_ignored_pairs(ATOM_CSV))
 
     return SimpleNamespace(
         # The prepared/cut PDB folder produced by Step 2, not the original
@@ -231,12 +251,16 @@ def parse_resume_from_step(value):
     if text.isdigit() and 1 <= int(text) <= max_step:
         return int(text)
 
-    valid = ", ".join(f"step {k}" for k in sorted(PIPELINE_STEPS))
-    raise ValueError(f"Invalid resume_from value: {value!r}. Use one of: {valid}.")
+    valid = ", ".join(f"{k:g}" for k in sorted(PIPELINE_STEPS))
+    raise ValueError(f"resume_from: '{value}' is not a step. Use one of {valid}.")
 
 def should_run_step(step_number, resume_from_step):
-    """True if step_number is at or after the resume point -- the gate every run_stepN_* call in main.py uses."""
-    return int(step_number) >= int(resume_from_step)
+    """True if step_number is at or after the resume point -- the gate every run_stepN_* call in main.py uses.
+
+    Compared as numbers, not as int(): int() made 7.1, 7.2 and 7.3 all 7,
+    so resume_from: 7.3 ran Steps 7.1 and 7.2 again first.
+    """
+    return float(step_number) >= float(resume_from_step)
 
 def print_step_header(step_number, title):
     """Print the boxed 'Step N: Title' banner every run_stepN_* function starts with."""
@@ -245,11 +269,248 @@ def print_step_header(step_number, title):
     print("==============================")
 
 def get_min_triangle_count(cfg):
-    """Read prep.in's min_triangle_count, shared as-is by Steps 5 and 6 (dedup/prune cluster-size floor)."""
+    """Read input.in's min_triangle_count, shared as-is by Steps 5 and 6 (dedup/prune cluster-size floor)."""
     return max(
         1,
         int(get_value(cfg, "min_triangle_count", default=MIN_TRIANGLE_COUNT_DEFAULT)),
     )
+
+
+# ==================================================
+# Start-up check of every setting
+# ==================================================
+# Each step reads its own settings only when it starts, so a typo in a
+# Step 7 setting used to stop a run after hours of Steps 1-6. check_settings
+# reads every setting at start-up instead (in a normal run and with
+# --check), with the same rules the steps use, and lists every problem at
+# once. A new input.in option needs a rule here as well as in
+# KNOWN_CONFIG_KEYS (main.py).
+
+# Settings with aliases, as Steps 7.1-7.3 read them (the first name is the
+# one input.in and the README use).
+_MIN_SIZE_KEYS = ("min_defect_size", "min defect size", "fit_min_defect_size", "analysis_min_defect_size")
+_MAX_SIZE_KEYS = ("max_defect_size", "max defect size", "fit_max_defect_size", "analysis_max_defect_size")
+_MIN_PROBABILITY_KEYS = ("min_probability", "min probability", "fit_min_probability", "analysis_min_probability")
+_PREFIX_KEYS = {
+    7.1: ("output_name_prefix", "output name prefix", "fit_output_prefix", "analysis_output_prefix", "out_prefix"),
+    7.2: ("output_name_prefix", "output name prefix", "classification_output_prefix", "out_prefix"),
+    7.3: ("output_name_prefix", "output name prefix", "curvature_output_prefix", "out_prefix"),
+}
+
+# (setting and its aliases, default) for every on/off setting.
+_ON_OFF_SETTINGS = (
+    (("verbose",), "off"),
+    (("fitting",), "on"),
+    (("cluster_count", "clusters_per_frame"), "on"),
+    (("coverage",), "on"),
+    (("distribution",), "on"),
+    (("defect_type_coverage",), "on"),
+    (("layer_analysis",), "on"),
+    (("layer_defect_mesh",), "on"),
+    (("curvature_analysis",), "on"),
+    (("curvature_full_mesh",), "on"),
+    (("curvature_defect_mesh",), "on"),
+)
+
+# (setting and its aliases, kind, smallest allowed, what it is, example).
+# kind: "int" (whole number, at least the smallest value) or "float" (a
+# number above the smallest value).
+_NUMBER_SETTINGS = (
+    (("cpu_workers", "workers"), "int", 1, "the number of CPU cores to use", "4"),
+    (("triangle_size", "triangle_area"), "float", 0, "the target triangle area in Å²", "1.0"),
+    (("triangle_max_cv",), "float", 0, "the largest allowed spread of triangle areas", "0.25"),
+    (("min_triangle_count",), "int", 1, "the smallest defect cluster, in triangles", "2"),
+    (("triangle_kd_tree",), "int", 1, "the number of neighbouring triangles searched", "48"),
+    (_MIN_SIZE_KEYS, "float", None, "the smallest defect size in the fit, in Å²", "15"),
+    (_MAX_SIZE_KEYS, "float", None, "the largest defect size in the fit, in Å²", "250"),
+    (("layer_thickness_tol",), "float", 0, "a distance in Å", "8.0"),
+    (("layer_max_pair_dist",), "float", 0, "a distance in Å", "40.0"),
+)
+
+
+def _setting_in_use(cfg, keys):
+    """(the key input.in uses for this setting, its value), or (None, None) when it is not set."""
+    for key in keys:
+        value = str(cfg.get(key, "")).strip()
+        if value != "":
+            return key, value
+    return None, None
+
+
+def _finite_number(text):
+    """float(text) for a finite number, else None ("nan", "inf" and words are not numbers)."""
+    try:
+        number = float(text)
+    except ValueError:
+        return None
+    return number if np.isfinite(number) else None
+
+
+def check_settings(cfg, config_dir):
+    """Check every setting in input.in, with the rules the steps use later.
+
+    cfg:        dict from load_input_file.
+    config_dir: folder of input.in (relative paths are read from there).
+    Returns: (problems, usable_cfg)
+      problems:   list of texts; each starts with the setting's name and
+                  says what to write instead.
+      usable_cfg: cfg without the bad values. The rest of the start-up
+                  check (frames, memory, disk) runs on it, with defaults in
+                  their place, so --check can report everything in one go.
+    """
+    problems = []
+    bad = set()
+
+    def flag(key, text):
+        problems.append(text)
+        if key is not None:
+            bad.add(key)
+
+    # ---- input ----
+    key, value = _setting_in_use(cfg, ("input",))
+    if key is None:
+        flag(None, "input: missing. Give the trajectory as one multi-frame PDB file, "
+                   "e.g. input: input/traj.pdb")
+    else:
+        path = cfg_path(value, config_dir).resolve()
+        if path.is_dir():
+            flag(key, f"input: {path} is a folder. Give one multi-frame PDB file, "
+                      "e.g. input: input/traj.pdb")
+        elif not path.is_file():
+            flag(key, f"input: no file at {path}. Paths are read from the folder of input.in.")
+
+    # ---- resume_from ----
+    key, value = _setting_in_use(cfg, ("resume_from",))
+    resume_from_step = 1
+    if key is not None:
+        try:
+            resume_from_step = parse_resume_from_step(value)
+        except ValueError as exc:
+            flag(key, str(exc))
+
+    # ---- model and custom_ff ----
+    key, value = _setting_in_use(cfg, ("model",))
+    models = sorted(p.name for p in (Path(__file__).resolve().parent / "lists" / "ff").iterdir() if p.is_dir())
+    if key is not None and value.upper() not in models:
+        flag(key, f"model: '{value}' is not available. Use one of {', '.join(models)}.")
+
+    key, value = _setting_in_use(cfg, ("custom_ff",))
+    if key is not None and value.lower() not in {"0", "false", "f", "no", "n", "off"}:
+        folder = cfg_path(_strip_optional_quotes(value), config_dir).resolve()
+        builtin = "or leave custom_ff empty to use the built-in MARTINI 3 force field."
+        if value.lower() in {"1", "true", "t", "yes", "y", "on"} and not folder.is_dir():
+            flag(key, f"custom_ff: write the folder that holds the force field's .itp files "
+                      f"(e.g. custom_ff: FF), not '{value}'; {builtin}")
+        elif not folder.is_dir():
+            flag(key, f"custom_ff: no folder at {folder}. Make it and put the force field's .itp "
+                      f"files in it, {builtin}")
+        elif not any(p.is_file() and p.suffix.lower() == ".itp" for p in folder.iterdir()):
+            flag(key, f"custom_ff: {folder} has no .itp files. Put the force field's .itp files "
+                      f"in it, {builtin}")
+
+    # ---- on/off ----
+    on = {}
+    for keys, default in _ON_OFF_SETTINGS:
+        key, value = _setting_in_use(cfg, keys)
+        on[keys[0]] = default == "on"
+        if key is None:
+            continue
+        try:
+            on[keys[0]] = as_bool(value)
+        except ValueError:
+            flag(key, f"{key}: write on or off. Got '{value}'.")
+
+    # ---- numbers ----
+    numbers = {}
+    for keys, kind, smallest, what, example in _NUMBER_SETTINGS:
+        key, value = _setting_in_use(cfg, keys)
+        if key is None:
+            continue
+        if kind == "int":
+            try:
+                number = int(value)
+            except ValueError:
+                number = None
+            if number is None or number < smallest:
+                flag(key, f"{key}: write a whole number of {smallest} or more ({what}), "
+                          f"e.g. {key}: {example}. Got '{value}'.")
+                continue
+        else:
+            number = _finite_number(value)
+            if number is None or (smallest is not None and number <= smallest):
+                above = "" if smallest is None else f" above {smallest:g}"
+                flag(key, f"{key}: write a number{above} ({what}), e.g. {key}: {example}. "
+                          f"Got '{value}'.")
+                continue
+        numbers[keys[0]] = number
+
+    key, value = _setting_in_use(cfg, ("layer_bilayer_frac",))
+    if key is not None:
+        number = _finite_number(value)
+        if number is None or not 0 < number <= 1:
+            flag(key, f"layer_bilayer_frac: write a fraction above 0 and at most 1, "
+                      f"e.g. layer_bilayer_frac: 0.5. Got '{value}'.")
+
+    key, value = _setting_in_use(cfg, _MIN_PROBABILITY_KEYS)
+    if key is not None:
+        number = _finite_number(value)
+        if number is None or not 0 < number <= 1:
+            flag(key, f"{key}: write a probability above 0 and at most 1, e.g. {key}: 1e-4. "
+                      f"Got '{value}'.")
+
+    key, value = _setting_in_use(cfg, ("layer_thickness",))
+    if key is not None and value.lower() != "auto":
+        number = _finite_number(value)
+        if number is None or number <= 0:
+            flag(key, f"layer_thickness: write auto, or a thickness in Å such as 29.5. Got '{value}'.")
+
+    key, value = _setting_in_use(cfg, ("curvature_frames",))
+    if key is not None:
+        try:
+            first, last = _parse_frame_range(cfg, key)
+        except ValueError:
+            first = last = None
+        if first is None or first < 0:
+            flag(key, f"curvature_frames: write the first and last frame as start-end, counted "
+                      f"from 0, e.g. curvature_frames: 0-99. Got '{value}'.")
+
+    # ---- settings that depend on each other ----
+    low, high = numbers.get("min_defect_size"), numbers.get("max_defect_size")
+    if low is not None and high is not None and low >= high:
+        flag(None, f"min_defect_size ({low:g}) must be smaller than max_defect_size ({high:g}).")
+
+    # ---- settings the steps of this run need ----
+    will_run = {s for s in PIPELINE_STEPS if should_run_step(s, resume_from_step)}
+    if not on["layer_analysis"]:
+        will_run.discard(7.2)
+    if not on["curvature_analysis"]:
+        will_run.discard(7.3)
+    analysis_steps = sorted(will_run & {7.1, 7.2, 7.3})
+    no_prefix = [s for s in analysis_steps if _setting_in_use(cfg, _PREFIX_KEYS[s])[0] is None]
+    if no_prefix:
+        listed = ", ".join(f"{s:g}" for s in no_prefix)
+        flag(None, f"output_name_prefix: missing. Step(s) {listed} start their file names with it, "
+                   "e.g. output_name_prefix: DAG025")
+    # Steps 7.2 and 7.3 always reuse the fit window of Step 7.1.
+    fit_steps = [s for s in analysis_steps if s != 7.1 or on["fitting"]]
+    if fit_steps:
+        listed = ", ".join(f"{s:g}" for s in fit_steps)
+        for keys, example in ((_MIN_SIZE_KEYS, "15"), (_MAX_SIZE_KEYS, "250")):
+            if _setting_in_use(cfg, keys)[0] is None:
+                flag(None, f"{keys[0]}: missing. The defect-size fit of Step(s) {listed} needs it, "
+                           f"e.g. {keys[0]}: {example}")
+    if 7.1 in fit_steps and _setting_in_use(cfg, _MIN_PROBABILITY_KEYS)[0] is None:
+        flag(None, "min_probability: missing. The defect-size fit of Step 7.1 needs it, "
+                   "e.g. min_probability: 1e-4 (or set fitting: off)")
+
+    for keys in _PREFIX_KEYS.values():
+        key, value = _setting_in_use(cfg, keys)
+        if key is not None and key not in bad and ("/" in value or "\\" in value):
+            flag(key, f"{key}: '{value}' contains a / or \\. It starts file names, so it cannot "
+                      "name a folder.")
+
+    usable = {k: v for k, v in cfg.items() if k not in bad}
+    return problems, usable
 
 def is_segfault_returncode(returncode):
     """True if a subprocess return code indicates it was killed by SIGSEGV.
@@ -283,16 +544,26 @@ def run_step1_atom_csv(
 ):
     """Step 1: build results/atom_info.csv from the first frame of the trajectory.
 
-    Resolves custom_ff (prep.in) into a type_folder/radius_folder pair --
+    Resolves custom_ff (input.in) into a type_folder/radius_folder pair --
     either the user's own custom_ff directory (both type and radius files
     expected in the same folder) or the built-in lib/lists/ff/<model>/
     {type,radius} defaults. "off"/"0"/"false"/"f"/"no"/"n" (case-insensitive)
     all mean "use the built-ins"; anything else non-empty is treated as a
     folder path.
 
+    An existing atom_info.csv is kept as it is, not rebuilt, when it has a
+    usable row for every (resname, atom_name) in the first frame and was
+    built with the same settings and force-field files (see
+    atom_csv_settings in lib/prep.py). That is what lets a user fix the CSV
+    by hand and then run from Step 1 again without losing the fix.
+
     Delegates the actual CSV-building to prep.py's write_atom_info_csv --
     this function is config resolution, validation, and reporting around
     that call.
+
+    Returns: list of (resname, atom_name, reason) for rows Step 4 cannot
+             use (atom_csv_problems). main.py stops the run when it is not
+             empty.
     """
     print_step_header(1, "Atom CSV")
 
@@ -315,27 +586,67 @@ def run_step1_atom_csv(
 
     neutral_values = as_list(get_value(cfg, "neutral", default=""))
     neutral_resnames = parse_neutral_resnames(neutral_values, model)
+    # main.py's IGNORE_RESNAMES, normalized the same way as the PDB residue names.
+    ignore_resnames = {normalize_resname(r, model) for r in IGNORE_RESNAMES if str(r).strip()}
 
     if not pdb_file.exists():
         raise FileNotFoundError(f"Representative PDB not found: {pdb_file.resolve()}")
-    if not type_folder.exists():
-        raise FileNotFoundError(f"Type folder not found: {type_folder.resolve()}")
-    if not radius_folder.exists():
-        raise FileNotFoundError(f"Radius folder not found: {radius_folder.resolve()}")
+    for folder in (type_folder, radius_folder):
+        if folder.is_dir():
+            continue
+        if custom_ff:
+            raise FileNotFoundError(
+                f"custom_ff: no folder at {folder.resolve()}. Make it and put the force field's "
+                ".itp files in it, or leave custom_ff empty to use the built-in force field."
+            )
+        raise FileNotFoundError(
+            f"The built-in force-field folder is missing: {folder.resolve()}. "
+            "The LipiDeA folder is incomplete; copy it again."
+        )
 
-    counts, unknown_rows, n_pairs, ff_file_used = write_atom_info_csv(
+    print(f"Config file:      {config_path}")
+    print(f"Input PDB:        {input_pdb.resolve()}")
+    print(f"First frame used: {pdb_file.resolve()}")
+    print(f"Output CSV:       {output_csv.resolve()}")
+
+    # ---- keep a CSV that is already complete ----
+    settings = atom_csv_settings(model, type_folder, radius_folder, neutral_resnames, ignore_resnames)
+    first_frame_pairs = unique_pairs_from_pdb(pdb_file, model)
+    if output_csv.is_file():
+        saved = read_atom_csv_settings(output_csv)
+        problems = atom_csv_problems(output_csv, first_frame_pairs)
+        if saved == settings and not problems:
+            counts = Counter(row["flag"].lower() for row in read_atom_csv_rows(output_csv).values())
+            print(
+                "\natom_info.csv already exists, has a usable row for every bead in the first frame, "
+                "and was built with the same settings and force-field files. Kept as it is, not rebuilt."
+            )
+            print("Delete it (and atom_info_settings.json) to build it again from the force field.")
+            print("\nFlag counts:")
+            for flag, n in sorted(counts.items()):
+                print(f"  {flag}: {n}")
+            progress.notice(f"Step 1: {output_csv} is complete and was kept as it is (not rebuilt).")
+            return []
+        if saved is None:
+            why = "no record of the settings it was built with"
+        elif saved != settings:
+            changed = sorted(k for k in settings if saved.get(k) != settings[k])
+            why = "built with different settings (" + ", ".join(changed) + ")"
+        else:
+            why = f"{len({(r, n) for r, n, _ in problems})} row(s) cannot be used as they are"
+        print(f"\nRebuilding the existing atom_info.csv: {why}.")
+
+    counts, unknown_rows, n_pairs, ff_file_used, carried_ignored, carried_filled = write_atom_info_csv(
         pdb_file=pdb_file,
         output_csv=output_csv,
         model=model,
         type_folder=type_folder,
         radius_folder=radius_folder,
         neutral_resnames=neutral_resnames,
+        ignore_resnames=ignore_resnames,
     )
+    write_atom_csv_settings(output_csv, settings)
 
-    print(f"Config file:      {config_path}")
-    print(f"Input PDB:        {input_pdb.resolve()}")
-    print(f"First frame used: {pdb_file.resolve()}")
-    print(f"Output CSV:       {output_csv.resolve()}")
     print(f"Unique pairs:     {n_pairs}")
     print(f"Custom FF:        {custom_ff}")
     if custom_ff_folder is not None:
@@ -355,12 +666,26 @@ def run_step1_atom_csv(
     print("\nFlag counts:")
     for flag, n in counts.items():
         print(f"  {flag}: {n}")
+    print(f"Auto-ignore resnames (main.py IGNORE_RESNAMES): {', '.join(sorted(ignore_resnames)) or 'none'}")
+    print(f"Ignored pairs ('{IGNORE_FLAG}'): {format_ignored_pairs(load_ignored_pairs(output_csv))}")
+    if carried_ignored:
+        print(
+            f"Kept '{IGNORE_FLAG}' from the existing atom_info.csv (not in IGNORE_RESNAMES): "
+            f"{format_ignored_pairs(carried_ignored)}"
+        )
+    if carried_filled:
+        print(
+            "Kept hand-filled atom_type/vdw_radius/flag from the existing atom_info.csv "
+            f"(the force field has no entry): {format_ignored_pairs(carried_filled)}"
+        )
 
     if unknown_rows:
         print(f"\nWARNING: {len(unknown_rows)} pairs had UNKNOWN atom_type.")
         print("First few UNKNOWN pairs:")
         for resname, atom_name in unknown_rows[:20]:
             print(f"  {resname:8s} {atom_name}")
+
+    return atom_csv_problems(output_csv, first_frame_pairs)
 
 
 
@@ -369,17 +694,22 @@ def run_step1_atom_csv(
 def run_step2_tiling_and_cutting(input_dir, output_dir, tiled_dir, frame_box_xyz):
     """Step 2: tile each frame 3x3 and cut a centered window back out.
 
-    Fixed geometry (tile count, cut scale) is not user-facing.
+    Fixed geometry (tile count, cut scale) is not user-facing. Beads flagged
+    "i" in atom_info.csv are dropped here, so the prepared frames never
+    contain them.
     """
+    ignored_pairs = load_ignored_pairs(ATOM_CSV)
+
     print_step_header(2, "Tiling and cutting")
     print(f"Fixed tiling:      {TILE_NX} x {TILE_NY}")
     print(f"Fixed cut scale:   {CUT_SCALE:.3f}x each frame's box_size.csv box in x/y")
     print("Center rule:       original/tiled/cut use the original atom-coordinate center")
-    print("Box source:        per-frame results/box_size.csv (X, Y, Z; atom bounding box)")
+    print("Box source:        per-frame results/box_size.csv (X, Y, Z; CRYST1, see its source column)")
     print(f"CPU workers:       {CPU_WORKERS}")
     print(f"Keep tiled files:  {KEEP_TILED}")
     if KEEP_TILED:
         print(f"Tiled folder:      {tiled_dir.resolve()}")
+    print(f"Ignored pairs:     {format_ignored_pairs(ignored_pairs)}")
 
     n_ok, n_total = process_pdb_folder(
         input_dir=input_dir,
@@ -392,6 +722,7 @@ def run_step2_tiling_and_cutting(input_dir, output_dir, tiled_dir, frame_box_xyz
         tiled_dir=tiled_dir,
         workers=CPU_WORKERS,
         frame_box_xyz=frame_box_xyz,
+        ignored_pairs=ignored_pairs,
     )
 
     print(f"\nDone: {n_ok}/{n_total} prepared PDB files written to {output_dir.resolve()}")
@@ -414,10 +745,15 @@ def run_step3_mesh_generation(cfg, config_dir, output_dir):
     frame finish. Every path out of the frame loop ticks exactly once --
     resume-skip, mesh failure, and success alike -- so the bar reaches its
     total on any run that completes.
+
+    Beads flagged "i" in atom_info.csv are dropped from every frame before
+    meshing (and from the LeafletFinder selection), so they cannot support
+    a mesh edge during the unsupported-edge trim.
     """
     print_step_header(3, "Mesh generation")
 
     args = parse_arguments(cfg, config_dir, output_dir)
+    ignored_pairs = load_ignored_pairs(ATOM_CSV)
 
     # Fallback selection lists. LeafletFinder is the default, but these are kept
     # for the fallback path inside process_pdb_to_meshes.
@@ -444,6 +780,7 @@ def run_step3_mesh_generation(cfg, config_dir, output_dir):
         print(f"  select='{args.leaflet_select}', cutoff={args.leaflet_cutoff}, pbc={args.leaflet_pbc}")
     else:
         print(f"  atom_name={atom_name_filter}, res_name={res_name_filter}")
+    print(f"Ignored pairs: {format_ignored_pairs(ignored_pairs)}")
 
     print("Triangle sizing:")
     print(f"  target mean area={args.triangle_size} Å^2")
@@ -477,6 +814,11 @@ def run_step3_mesh_generation(cfg, config_dir, output_dir):
             continue
 
         print(f"\n🟦 Processing frame {frame_idx} ({pdb_file})")
+        diagnostics.checkpoint(frame_idx)
+
+        frame_data["atoms"], n_ignored = drop_ignored_atoms(frame_data["atoms"], ignored_pairs)
+        if n_ignored:
+            print(f"[ignore] dropped {n_ignored} atom(s) flagged '{IGNORE_FLAG}' in atom_info.csv")
 
         mesh_upper, mesh_lower = process_pdb_to_meshes(
             frame_data=frame_data,
@@ -597,17 +939,26 @@ def run_step3_mesh_generation_with_failsafe(config_path, script_path, worker_env
     terminal either way. On a segfault restart the bar restarts from the
     resume point rather than from zero.
 
-    Raises RuntimeError if Step 3 segfaults more than max_restarts times, or
-    if it fails with any non-segfault, non-zero return code (that failure
-    mode is never retried, since a silent restart could mask a real bug
-    behind an apparent success).
+    Raises diagnostics.WorkerDied if Step 3 segfaults more than max_restarts
+    times, or if the worker is killed or exits with any other non-zero
+    return code (that failure mode is never retried, since a silent restart
+    could mask a real bug behind an apparent success). The return code is
+    carried on the exception, and lib/diagnostics.py turns it into a plain
+    explanation (-9 = killed, usually out of memory; -11 = segfault; ...).
+    A Python error inside the worker is recorded by the worker itself, and
+    surfaces here as diagnostics.AlreadyReported.
     """
     script_path = Path(script_path).resolve()
     attempts = 0
 
+    # The worker sets the step itself once it is up, but it can die while
+    # still importing; the status file should say Step 3 by then.
+    diagnostics.set_step(3, PIPELINE_STEPS[3])
+
     while True:
         env = os.environ.copy()
         env[worker_env] = "1"
+        env[diagnostics.PARENT_PID_ENV] = str(os.getpid())
 
         proc = subprocess.run(
             [sys.executable, str(script_path), str(config_path)],
@@ -620,17 +971,20 @@ def run_step3_mesh_generation_with_failsafe(config_path, script_path, worker_env
 
         if is_segfault_returncode(proc.returncode) and attempts < int(max_restarts):
             attempts += 1
-            # Silent restart: the completed-frame resume logic inside Step 3
-            # will skip already written mesh NPZs.
+            # Restart: the completed-frame resume logic inside Step 3 will
+            # skip already written mesh NPZs. Not shown on the terminal, but
+            # noted in the log so a frame that keeps crashing can be found.
+            frame = diagnostics.read_status(RESULTS_DIR).get("frame")
+            print(
+                f"⚠️  Mesh worker segfaulted at frame {frame}; "
+                f"restart {attempts}/{int(max_restarts)}."
+            )
             continue
 
-        if is_segfault_returncode(proc.returncode):
-            raise RuntimeError(
-                f"Mesh generation segfaulted {attempts + 1} times. "
-                "The mesh resume files were kept, but the failing frame likely needs inspection."
-            )
+        if diagnostics.worker_reported_failure():
+            raise diagnostics.AlreadyReported()
 
-        raise RuntimeError(f"Mesh generation failed with return code {proc.returncode}.")
+        raise diagnostics.WorkerDied("the mesh worker", proc.returncode, restarts=attempts)
 
 # ---------- Step 4: Defect finding ----------
 
@@ -716,11 +1070,8 @@ def run_step4_defect_finding():
     raw defect NPZ that DEFECT_STORE_DEBUG_NPZ gates the writing of, so
     resume can't work without it regardless of DEFECT_RESUME's own setting.
 
-    Exits the process (sys.exit(1)) rather than raising if the required
-    input directories (DEFECT_INPUT_DIR, DEFECT_NPZ_DIR) don't exist --
-    the only place in this file that exits instead of raising, since this
-    runs as Step 4 of the full pipeline rather than in an isolated
-    subprocess like Step 3.
+    Raises FileNotFoundError if the required input directories
+    (DEFECT_INPUT_DIR, DEFECT_NPZ_DIR) don't exist.
     """
     print_step_header(4, "Defect finding")
     print(f"Input PDB folder:     {DEFECT_INPUT_DIR}")
@@ -749,11 +1100,15 @@ def run_step4_defect_finding():
     logging.info(f"Numba threads: {defect_tools.get_num_threads()}")
 
     if not os.path.isdir(DEFECT_INPUT_DIR):
-        logging.error(f"Input PDB folder not found: {DEFECT_INPUT_DIR}")
-        sys.exit(1)
+        raise FileNotFoundError(
+            f"Prepared PDB folder not found: {DEFECT_INPUT_DIR}\n"
+            "Step 2 writes it. Rerun with resume_from: 2 or earlier."
+        )
     if not os.path.isdir(DEFECT_NPZ_DIR):
-        logging.error(f"Mesh NPZ folder not found: {DEFECT_NPZ_DIR}")
-        sys.exit(1)
+        raise FileNotFoundError(
+            f"Mesh NPZ folder not found: {DEFECT_NPZ_DIR}\n"
+            "Step 3 writes it. Rerun with resume_from: 3 or earlier."
+        )
 
     os.makedirs(DEFECT_OUTPUT_DIR, exist_ok=True)
     ply_up_dir = DEFECT_RAW_UPPER_DIR
@@ -790,6 +1145,8 @@ def run_step4_defect_finding():
         )
 
     atom_table = defect_tools.load_atom_table_csv(DEFECT_ATOM_CSV)
+    ignored_pairs = {key for key, info in atom_table.items() if info["flag"] == IGNORE_FLAG}
+    print(f"Ignored pairs:        {format_ignored_pairs(ignored_pairs)}")
     # Same generator problem as Step 3: count the prepared PDBs for the total.
     progress.set_total(len(glob.glob(os.path.join(str(DEFECT_INPUT_DIR), FRAME_PATTERN))))
     total_times = defaultdict(float)
@@ -805,6 +1162,7 @@ def run_step4_defect_finding():
 
         frame_times = defaultdict(float)
         print(f"\n🟦 Processing frame {frame_idx} from file: {pdb_file}")
+        diagnostics.checkpoint(frame_idx)
 
         with defect_tools.timed("load_frame_npz", frame_times):
             mesh_fname = (
@@ -827,7 +1185,11 @@ def run_step4_defect_finding():
                 n_up = int(frame_npz["n_up"])
 
         with defect_tools.timed("positions_from_pdb_csv", frame_times):
-            atoms = frame_data["atoms"]
+            # Ignored beads are removed before positions are built, so they
+            # never enter the kNN assignment or the coverage/veto check.
+            atoms, n_ignored = drop_ignored_atoms(frame_data["atoms"], ignored_pairs)
+            if n_ignored:
+                print(f"[ignore] dropped {n_ignored} atom(s) flagged '{IGNORE_FLAG}' in atom_info.csv")
             for a in atoms:
                 key = (a.get("res_name"), a.get("atom_name"))
                 info = atom_table.get(key)
@@ -1061,8 +1423,7 @@ def _get_required_float(cfg, *keys):
     """
     value = get_value(cfg, *keys, default=None)
     if value is None or str(value).strip() == "":
-        joined = " / ".join(keys)
-        raise ValueError(f"Missing required Step-7 fitting config value: {joined}")
+        raise ValueError(f"{keys[0]}: missing. Set it in input.in.")
     return float(value)
 
 def _get_required_text(cfg, *keys):
@@ -1070,8 +1431,7 @@ def _get_required_text(cfg, *keys):
     """
     value = get_value(cfg, *keys, default=None)
     if value is None or str(value).strip() == "":
-        joined = " / ".join(keys)
-        raise ValueError(f"Missing required Step-7 fitting config value: {joined}")
+        raise ValueError(f"{keys[0]}: missing. Set it in input.in.")
     return str(value).strip()
 
 # ---------- Step 7: Analysis ----------
@@ -1080,7 +1440,7 @@ def run_step7_fitting(cfg, frame_box_xyz=None):
     """Step 7: five independently-toggleable analyses over results/pruned.csv (Step 6's output).
 
     Each analysis (fitting, cluster_count, coverage, distribution,
-    defect_type_coverage) is gated by its own prep.in on/off key and writes
+    defect_type_coverage) is gated by its own input.in on/off key and writes
     its own summary file -- turning one off does not affect the others.
 
     frame_box_xyz is required only if coverage is on (coverage needs each
@@ -1089,7 +1449,7 @@ def run_step7_fitting(cfg, frame_box_xyz=None):
     clear ValueError here rather than failing deep inside coverage's own
     code.
     """
-    print_step_header(7, "Analysis")
+    print_step_header(7.1, "Analysis")
 
     # Per-analysis toggles. Add future analyses here with their own on/off key.
     fitting_on = as_bool(get_value(cfg, "fitting", default="on"), default=True)
@@ -1097,14 +1457,7 @@ def run_step7_fitting(cfg, frame_box_xyz=None):
     coverage_on = as_bool(get_value(cfg, "coverage", default="on"), default=True)
     distribution_on = as_bool(get_value(cfg, "distribution", default="on"), default=True)
     defect_type_coverage_on = as_bool(get_value(cfg, "defect_type_coverage", default="on"), default=True)
-    output_prefix = _get_required_text(
-        cfg,
-        "output_name_prefix",
-        "output name prefix",
-        "fit_output_prefix",
-        "analysis_output_prefix",
-        "out_prefix",
-    )
+    output_prefix = _get_required_text(cfg, *_PREFIX_KEYS[7.1])
 
     print(f"Input cluster CSV:  {ANALYSIS_INPUT_CSV}")
     print(f"Output folder:      {ANALYSIS_OUTPUT_DIR}")
@@ -1122,21 +1475,12 @@ def run_step7_fitting(cfg, frame_box_xyz=None):
     # ---- Analysis: fitting ----
     if fitting_on:
         ran_any = True
-        min_defect_size = _get_required_float(
-            cfg, "min_defect_size", "min defect size",
-            "fit_min_defect_size", "analysis_min_defect_size",
-        )
-        max_defect_size = _get_required_float(
-            cfg, "max_defect_size", "max defect size",
-            "fit_max_defect_size", "analysis_max_defect_size",
-        )
-        min_probability = _get_required_float(
-            cfg, "min_probability", "min probability",
-            "fit_min_probability", "analysis_min_probability",
-        )
+        min_defect_size = _get_required_float(cfg, *_MIN_SIZE_KEYS)
+        max_defect_size = _get_required_float(cfg, *_MAX_SIZE_KEYS)
+        min_probability = _get_required_float(cfg, *_MIN_PROBABILITY_KEYS)
         if not (0.0 < min_probability <= 1.0):
             raise ValueError(
-                "Step-7 min_probability must be a probability between 0 and 1. "
+                "min_probability must be a probability between 0 and 1. "
                 "Example: min_probability: 1e-4"
             )
         min_probability_power = np.log10(min_probability)
@@ -1247,39 +1591,38 @@ def run_step7_fitting(cfg, frame_box_xyz=None):
     progress.tick()
 
     if not ran_any:
-        print("\nStep 7: every individual analysis is off -> nothing was written.")
+        print("\nStep 7.1: every individual analysis is off -> nothing was written.")
 
 
 
-def _resolve_subanalysis_fit_bound(cfg, step7_key, caller_name):
-    """Resolve a Step 8/9 sub-analysis fit-window bound from Step 7's own key.
+def _resolve_subanalysis_fit_bound(cfg, keys, step):
+    """Read a bound of the fit window (min/max_defect_size) for the fit inside Step 7.2 or 7.3.
 
-    Both layer_fitting (Step 8) and curvature_fitting (Step 9) always reuse
-    Step 7's min_defect_size/max_defect_size -- there is no separate
-    layer_fit_*/curvature_fit_* override anymore. caller_name only affects
-    the wording of the raised error, so each call site still gets a message
-    naming itself rather than a generic one.
+    Both always reuse the fit window of Step 7.1, so they read the same
+    setting with the same aliases (keys: _MIN_SIZE_KEYS or _MAX_SIZE_KEYS).
+    step only names the step in the error (check_settings normally finds a
+    missing value at start-up already).
     """
-    raw7 = get_value(cfg, step7_key, default=None)
-    if raw7 is not None and str(raw7).strip() != "":
-        return float(raw7)
+    raw = get_value(cfg, *keys, default=None)
+    if raw is not None and str(raw).strip() != "":
+        return float(raw)
     raise ValueError(
-        f"{caller_name} needs Step 7's '{step7_key}' set in prep.in "
-        f"({caller_name} always reuses the Step-7 fitting window)."
+        f"{keys[0]}: missing. The defect-size fit of Step {step} needs it "
+        f"(Steps 7.2 and 7.3 reuse the fit window of Step 7.1)."
     )
 
 
 # ---------- Step 8: Layer classification ----------
 
 def _resolve_subanalysis_min_probability(cfg):
-    """Resolve the Step 8/9 sub-analysis probability floor from Step 7's min_probability.
+    """Resolve the Step 7.2/9 sub-analysis probability floor from Step 7's min_probability.
 
     Shared by both layer_fitting and curvature_fitting -- always reuses
     Step 7's own min_probability, None (no floor) if that isn't set either.
     """
-    raw7 = get_value(cfg, "min_probability", default=None)
-    if raw7 is not None and str(raw7).strip() != "":
-        return float(raw7)
+    raw = get_value(cfg, *_MIN_PROBABILITY_KEYS, default=None)
+    if raw is not None and str(raw).strip() != "":
+        return float(raw)
     return None
 
 def _get_optional_float(cfg, *keys, default):
@@ -1291,7 +1634,7 @@ def _get_optional_float(cfg, *keys, default):
 
 
 def _parse_thickness_setting(cfg):
-    """Parse prep.in's layer_thickness: "auto" (per-frame median, the default) or a fixed Å value.
+    """Parse input.in's layer_thickness: "auto" (per-frame median, the default) or a fixed Å value.
 
     Returns None for "auto" -- classify.py's classify_cluster_layers treats
     None as the signal to compute a per-frame median itself, rather than
@@ -1309,22 +1652,16 @@ def _parse_thickness_setting(cfg):
     
 
 def run_step8_layers(cfg):
-    """Step 8: per-cluster monolayer/bilayer tagging, plus its always-on packing-defect-constant sub-analysis.
+    """Step 7.2: per-cluster monolayer/bilayer tagging, plus its always-on packing-defect-constant sub-analysis.
     """
-    print_step_header(8, "Layer classification")
+    print_step_header(7.2, "Layer classification")
 
     layer_on = as_bool(get_value(cfg, "layer_analysis", default="on"), default=True)
     if not layer_on:
-        print("layer_analysis: off -> skipping Step 8.")
+        print("layer_analysis: off -> skipping Step 7.2.")
         return
 
-    output_prefix = _get_required_text(
-        cfg,
-        "output_name_prefix",
-        "output name prefix",
-        "classification_output_prefix",
-        "out_prefix",
-    )
+    output_prefix = _get_required_text(cfg, *_PREFIX_KEYS[7.2])
 
     thickness = _parse_thickness_setting(cfg)
     thickness_tol = _get_optional_float(cfg, "layer_thickness_tol", default=CLASSIFY_LAYER_THICKNESS_TOL)
@@ -1365,8 +1702,8 @@ def run_step8_layers(cfg):
     # ---- Sub-analysis: monolayer vs bilayer packing-defect constant fit ----
     # Always runs now (no layer_fitting toggle); always reuses Step 7's
     # min_defect_size/max_defect_size/min_probability.
-    fit_min = _resolve_subanalysis_fit_bound(cfg, "min_defect_size", "layer_fitting")
-    fit_max = _resolve_subanalysis_fit_bound(cfg, "max_defect_size", "layer_fitting")
+    fit_min = _resolve_subanalysis_fit_bound(cfg, _MIN_SIZE_KEYS, 7.2)
+    fit_max = _resolve_subanalysis_fit_bound(cfg, _MAX_SIZE_KEYS, 7.2)
     fit_min_prob = _resolve_subanalysis_min_probability(cfg)
 
     fit_result = analysis_tools.run_defect_constant_fit(
@@ -1390,7 +1727,7 @@ def run_step8_layers(cfg):
 # ---------- Step 9: Curvature ----------
 
 def _parse_frame_range(cfg, *keys, default=None):
-    """Parse prep.in's curvature_frames "start-end" (e.g. "1990-2000") into an inclusive (start, end) int tuple.
+    """Parse input.in's curvature_frames "start-end" (e.g. "1990-2000") into an inclusive (start, end) int tuple.
 
     Returns default (None = all frames) if unset. Raises ValueError for
     anything that isn't two integers separated by a single "-", or where
@@ -1413,16 +1750,16 @@ def _parse_frame_range(cfg, *keys, default=None):
 
 
 def run_step9_curvature_cfg(cfg):
-    """Step 9: curvature analysis, plus its always-on packing-defect-constant-by-H-segment sub-analysis.
+    """Step 7.3: curvature analysis, plus its always-on packing-defect-constant-by-H-segment sub-analysis.
 
     Segment count (CURVATURE_FIT_SEGMENTS) is a main.py constant, not a
-    prep.in key.
+    input.in key.
     """
-    print_step_header(9, "Curvature analysis")
+    print_step_header(7.3, "Curvature analysis")
 
     curvature_on = as_bool(get_value(cfg, "curvature_analysis", default="on"), default=True)
     if not curvature_on:
-        print("curvature_analysis: off -> skipping Step 9.")
+        print("curvature_analysis: off -> skipping Step 7.3.")
         return
 
     full_mesh_on = as_bool(get_value(cfg, "curvature_full_mesh", default="on"), default=True)
@@ -1453,29 +1790,23 @@ def run_step9_curvature_cfg(cfg):
         frame_range=frame_range,
     )
 
-    print(f"Step 9: jobs_processed={result['frames_processed']} "
+    print(f"Step 7.3: jobs_processed={result['frames_processed']} "
           f"jobs_skipped(resume)={result['frames_skipped']}")
-    print(f"Step 9: new cluster rows this run={result['clusters_classified']}")
-    print(f"Step 9: curvature NPZ -> {result['npz_dir']}")
-    print(f"Step 9: CSV           -> {result['csv_path']}")
+    print(f"Step 7.3: new cluster rows this run={result['clusters_classified']}")
+    print(f"Step 7.3: curvature NPZ -> {result['npz_dir']}")
+    print(f"Step 7.3: CSV           -> {result['csv_path']}")
     if full_mesh_on:
-        print(f"Step 9: full-mesh PLY -> {result['full_mesh_dir']}")
+        print(f"Step 7.3: full-mesh PLY -> {result['full_mesh_dir']}")
     if defect_mesh_on:
-        print(f"Step 9: defect PLY    -> {result['defects_dir']}")
+        print(f"Step 7.3: defect PLY    -> {result['defects_dir']}")
 
     # ---- Sub-analysis: packing-defect constant fit by H segment ----
     # Always runs now (no curvature_fitting toggle); always reuses Step 7's
     # min_defect_size/max_defect_size/min_probability. Segment count is fixed
-    # internally (CURVATURE_FIT_SEGMENTS in main.py), no longer a prep.in key.
-    output_prefix = _get_required_text(
-        cfg,
-        "output_name_prefix",
-        "output name prefix",
-        "curvature_output_prefix",
-        "out_prefix",
-    )
-    fit_min = _resolve_subanalysis_fit_bound(cfg, "min_defect_size", "curvature_fitting")
-    fit_max = _resolve_subanalysis_fit_bound(cfg, "max_defect_size", "curvature_fitting")
+    # internally (CURVATURE_FIT_SEGMENTS in main.py), no longer a input.in key.
+    output_prefix = _get_required_text(cfg, *_PREFIX_KEYS[7.3])
+    fit_min = _resolve_subanalysis_fit_bound(cfg, _MIN_SIZE_KEYS, 7.3)
+    fit_max = _resolve_subanalysis_fit_bound(cfg, _MAX_SIZE_KEYS, 7.3)
     fit_min_prob = _resolve_subanalysis_min_probability(cfg)
     n_segments = max(1, int(CURVATURE_FIT_SEGMENTS))
 
@@ -1578,42 +1909,3 @@ def run_post_pipeline_cleanup():
             print(f"  {label}: kept ({path})")
         else:
             _delete_folder_if_requested(label, path)
-
-
-
-# ==================================================
-# Pipeline step timing report
-# ==================================================
-
-def write_step_timings_txt(step_times, results_dir):
-    """Write one row per pipeline step (seconds and minutes) to results/step_timings.txt.
-
-
-    step_times: {step_number: elapsed_wall_clock_seconds}, populated only
-                for steps that actually ran this session (built up by
-                main.py's main() as each should_run_step block executes).
-    Returns: the written file's Path.
-    """
-    out_path = Path(results_dir) / "step_timings.txt"
-
-    header = f"{'step':<5}{'name':<24}{'seconds':>12}{'minutes':>12}"
-    lines = [
-        "==============================",
-        "Pipeline step timings",
-        "==============================",
-        header,
-    ]
-
-    total_seconds = 0.0
-    for step_number in sorted(PIPELINE_STEPS):
-        name = PIPELINE_STEPS[step_number]
-        seconds = float(step_times.get(step_number, 0.0))
-        total_seconds += seconds
-        lines.append(f"{step_number:<5}{name:<24}{seconds:>12.3f}{seconds / 60.0:>12.3f}")
-
-    lines.append("-" * len(header))
-    lines.append(f"{'total':<29}{total_seconds:>12.3f}{total_seconds / 60.0:>12.3f}")
-
-    out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    print(f"\nWrote pipeline step timings: {out_path}")
-    return out_path

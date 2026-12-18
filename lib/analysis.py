@@ -67,7 +67,7 @@ def load_cluster_areas(csv_path):
     """
     csv_path = Path(csv_path)
     if not csv_path.is_file():
-        raise FileNotFoundError(f"Step-7 fitting input CSV not found: {csv_path.resolve()}")
+        raise FileNotFoundError(f"Step 7.1 input CSV not found: {csv_path.resolve()}")
 
     with csv_path.open("r", encoding="utf-8-sig", newline="") as f:
         reader = csv.DictReader(f)
@@ -83,7 +83,7 @@ def load_cluster_areas(csv_path):
 
         if area_col is None:
             raise ValueError(
-                "Step-7 fitting CSV must contain one area column: "
+                "The Step 7.1 CSV must contain one area column: "
                 "area_angstrom2, patch_area_A2, or area. "
                 f"Found columns: {columns}"
             )
@@ -201,10 +201,10 @@ def fit_log_probability(bin_mids, probabilities, counts, min_defect_size, max_de
 
     if x.size < 3:
         raise RuntimeError(
-            "Not enough histogram bins in the requested Step-7 fit window after applying "
-            "the area and minimum-probability cutoffs. "
-            f"Found {x.size}; need at least 3. Try widening min/max defect size "
-            "or lowering min_probability."
+            f"The defect-size fit has only {x.size} point(s) to fit (it needs at least 3): few "
+            "defect sizes between min_defect_size and max_defect_size have a probability of at "
+            "least min_probability. Widen the window (min_defect_size, max_defect_size) or "
+            "lower min_probability."
         )
 
     log_y = np.log(y)
@@ -1694,7 +1694,7 @@ def run_curvature_segment_fit(
     _resolve_curvature_fit_bound / _resolve_curvature_fit_min_probability),
     same reuse pattern as Step 8's run_defect_constant_fit. n_segments is
     CURVATURE_FIT_SEGMENTS in main.py -- a code-level constant, not a
-    prep.in key.
+    input.in key.
 
     Writes (all in output_dir):
       <prefix>_curvature_segments.txt

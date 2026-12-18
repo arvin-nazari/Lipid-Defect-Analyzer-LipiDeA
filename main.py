@@ -1,25 +1,52 @@
-"""LipiDeA v1.0
+"""LipiDeA v1.1
 By Arvin Nazari and Yu-ming M. Huang
 
 Command for running:
-    python main.py *.in
+    python main.py input.in
+
+Test the settings and the machine without running anything:
+    python main.py input.in --check
 
 """
 
-__version__ = "1.0"
+__version__ = "1.1"
 
 
 from pathlib import Path
+import glob
 import os
 import sys
 import tempfile
-import time
 from types import SimpleNamespace
 
-from lib.prep import split_multiframe_pdb, get_or_build_frame_box_csv
-from lib.utilities import as_bool, cfg_path, get_value, load_input_file
-from lib import progress
-from lib.helpers import *
+from lib import diagnostics
+
+# A normal run is two processes: a small supervisor, which only watches, and
+# the pipeline below it. If the pipeline is killed (out of memory, a job
+# scheduler, a crash) the supervisor is still there to say what happened.
+# This call starts the pipeline as a child and never returns when this
+# process is the supervisor. It has to come before the heavy imports, so
+# that the supervisor itself stays small. See lib/diagnostics.py.
+if __name__ == "__main__":
+    diagnostics.maybe_supervise(Path(__file__).resolve(), sys.argv[1:])
+
+try:
+    from lib.prep import (
+        split_multiframe_pdb, get_or_build_frame_box_csv, get_or_check_frame_layout,
+        atom_csv_problems, format_atom_csv_problems,
+    )
+    from lib.utilities import as_bool, cfg_path, get_value, load_input_file
+    from lib import progress
+    from lib import performance
+    from lib.helpers import *
+except (ImportError, MemoryError) as exc:
+    # A missing package, or no memory left even to load them.
+    diagnostics.fail_on_import_error(exc)
+
+# MDAnalysis (through gsd) turns SIGTERM into a delayed sys.exit(1); give it
+# back its default, so that `kill` stops the run at once. See
+# default_sigterm in lib/diagnostics.py.
+diagnostics.default_sigterm()
 
 # ==================================================
 # CPU workers
@@ -28,7 +55,7 @@ from lib.helpers import *
 # is independent (see run_step4_defect_finding in lib/helpers.py -- Numba
 # picks its own default).
 #
-# The user's cpu_workers/workers key in prep.in (applied in
+# The user's cpu_workers/workers key in input.in (applied in
 # apply_user_config_overrides, lib/helpers.py) is the priority and is used
 # verbatim across Steps 2, 5, 6, 7.2, 7.3. If the user does not set it, the
 # default is a flat 4.
@@ -55,7 +82,7 @@ FRAME_PATTERN = "frame_*.pdb"
 # ==================================================
 # Terminal output
 # ==================================================
-# verbose (prep.in, on/off) picks between the two output modes. off is the
+# verbose (input.in, on/off) picks between the two output modes. off is the
 # default for a published release: every step prints a progress bar to the
 # terminal and the full text output goes to RUN_LOG instead. on reproduces
 # the original print-everything behavior and writes no log.
@@ -66,6 +93,25 @@ VERBOSE_DEFAULT = False
 RUN_LOG = os.path.join(RESULTS_DIR, "run.log")
 
 # ==================================================
+# Step 1: Atom CSV
+# ==================================================
+# Residue names that Step 1 flags "i" (ignore) automatically in
+# results/atom_info.csv. Every bead of these residues is then dropped from
+# Steps 2-4 (see the ignore mask in lib/prep.py). Not read from input.in --
+# change here only.
+#
+# Matching is on the residue name after normalization (upper-cased, and
+# truncated to 4 characters for CG), so "TIP3P" here would match "TIP3".
+# "i" overrides input.in's `neutral`. An empty list turns automatic ignoring
+# off; flagging rows "i" by hand in atom_info.csv still works.
+IGNORE_RESNAMES = [
+    # water
+    "W", "TW", "SW", "WF", "PW", "SOL", "HOH", "WAT", "TIP3",
+    # ions
+    "ION", "NA", "CL", "K", "SOD", "CLA", "POT",
+]
+
+# ==================================================
 # Step 2: Tiling and cutting
 # ==================================================
 TILE_NX = 3
@@ -74,7 +120,7 @@ CUT_SCALE = 1.5          # final cut window = 150% of each frame's PDB box in x/
 
 # Code-level debug option: keep_tiled writes the intermediate 3x3-tiled PDB
 # to disk (before the cut window is taken back out of it). Not read from
-# prep.in -- change here only.
+# input.in -- change here only.
 KEEP_TILED = False
 TILED_DIR_NAME = "tiled"
 
@@ -281,6 +327,34 @@ IGNORED_CONFIG_KEYS = {
 
 
 # ==================================================
+# Recognized config keys
+# ==================================================
+# Every key (and accepted alias) the pipeline reads from input.in. The
+# start-up check warns about any key in input.in that is in neither this
+# set nor IGNORED_CONFIG_KEYS, which is how a typo like "triangle_sise" gets
+# noticed instead of silently falling back to the default. A new option has
+# to be added here too.
+KNOWN_CONFIG_KEYS = {
+    "verbose", "cpu_workers", "workers", "resume_from",
+    "input", "model", "neutral", "custom_ff",
+    "res_name", "atom_name",
+    "triangle_size", "triangle_area", "triangle_max_cv", "min_triangle_count",
+    "triangle_kd_tree",
+    "output_name_prefix", "output name prefix",
+    "fit_output_prefix", "analysis_output_prefix", "classification_output_prefix",
+    "curvature_output_prefix", "out_prefix",
+    "fitting",
+    "min_defect_size", "min defect size", "fit_min_defect_size", "analysis_min_defect_size",
+    "max_defect_size", "max defect size", "fit_max_defect_size", "analysis_max_defect_size",
+    "min_probability", "min probability", "fit_min_probability", "analysis_min_probability",
+    "cluster_count", "clusters_per_frame", "coverage", "distribution", "defect_type_coverage",
+    "layer_analysis", "layer_thickness", "layer_thickness_tol", "layer_max_pair_dist",
+    "layer_bilayer_frac", "layer_defect_mesh",
+    "curvature_analysis", "curvature_full_mesh", "curvature_defect_mesh", "curvature_frames",
+}
+
+
+# ==================================================
 # Output path rebasing
 # ==================================================
 # Every path constant defined above, in definition order. Order does not
@@ -379,31 +453,126 @@ def is_mesh_worker_process():
 
 
 
-def main():
+def steps_to_run(cfg, resume_from_step):
+    """The pipeline steps this run will execute: from resume_from on, minus 7.2/7.3 when switched off."""
+    will_run = {s for s in PIPELINE_STEPS if should_run_step(s, resume_from_step)}
+    if not as_bool(get_value(cfg, "layer_analysis", default="on"), default=True):
+        will_run.discard(7.2)
+    if not as_bool(get_value(cfg, "curvature_analysis", default="on"), default=True):
+        will_run.discard(7.3)
+    return will_run
+
+
+def resource_plan(cfg, resume_from_step, model):
+    """The settings the start-up memory and disk estimates need (see lib/estimate.py)."""
+    def on(key):
+        return as_bool(get_value(cfg, key, default="on"), default=True)
+
+    return {
+        "steps": sorted(steps_to_run(cfg, resume_from_step)),
+        "triangle_size": float(get_value(cfg, "triangle_size", "triangle_area", default=1.0)),
+        "ignore_resnames": IGNORE_RESNAMES,
+        "model": model,
+        "toggles": {
+            key: on(key)
+            for key in ("layer_defect_mesh", "curvature_full_mesh", "curvature_defect_mesh")
+        },
+    }
+
+
+def missing_resume_inputs(cfg, resume_from_step):
+    """List outputs of skipped steps that a step about to run needs but cannot find.
+
+    Used only for the start-up warning (diagnostics.run_preflight): with
+    resume_from: N, Steps 1..N-1 do not run, so whatever they wrote has to
+    be on disk already. Steps 7.2 and 7.3 count only when switched on.
+
+    Returns: list of (path, producing step, needing step).
+    """
+    will_run = steps_to_run(cfg, resume_from_step)
+
+    # (producing step, path, file pattern or None for a single file, needing steps)
+    outputs = [
+        (1, ATOM_CSV, None, (4,)),
+        (2, OUTPUT_DIR, FRAME_PATTERN, (3, 4)),
+        (3, MESH_NPZ_DIR, "frame_*_mesh_predefect.npz", (4, 7.2, 7.3)),
+        (4, DEFECT_RAW_NPZ_DIR, "frame_*_radius_defects.npz", (5,)),
+        (5, DEDUP_OUTPUT_NPZ_DIR, "*.npz", (6,)),
+        (6, PRUNE_CSV_OUT, None, (7.1,)),
+        (6, PRUNE_NPZ_DIR, "*.npz", (7.2, 7.3)),
+    ]
+
+    missing = []
+    for producer, path, pattern, consumers in outputs:
+        if producer in will_run:
+            continue
+        needed_by = sorted(will_run.intersection(consumers))
+        if not needed_by:
+            continue
+        found = os.path.isfile(path) if pattern is None else bool(glob.glob(os.path.join(path, pattern)))
+        if not found:
+            missing.append((path, producer, needed_by[0]))
+    return missing
+
+
+def stop_if_atom_csv_has_problems(problems):
+    """Stop the run with a plain report when atom_info.csv has rows Step 4 cannot use.
+
+    problems: list from lib/prep.py atom_csv_problems.
+    """
+    if problems:
+        n_rows = len({(res, name) for res, name, _ in problems})
+        raise diagnostics.AtomCsvNeedsFix(ATOM_CSV, format_atom_csv_problems(problems), n_rows)
+
+
+def step_outputs():
+    """{step: [files and folders the step writes]}, for the disk line of the performance summary."""
+    return {
+        1: [ATOM_CSV],
+        2: [OUTPUT_DIR],
+        3: [MESH_DIR],
+        4: [DEFECT_OUTPUT_DIR],
+        5: [os.path.dirname(DEDUP_OUTPUT_NPZ_DIR)],
+        6: [PRUNE_OUTPUT_DIR, PRUNE_CSV_OUT],
+        7.1: [ANALYSIS_OUTPUT_DIR],
+        7.2: [CLASSIFY_OUTPUT_DIR],
+        7.3: [CURVATURE_OUTPUT_DIR],
+    }
+
+
+def run_pipeline():
     # Usage:
-    #   python main.py prep.in
-    # If no config file is given, it uses prep.in in the current folder.
+    #   python main.py input.in
+    # If no config file is given, it uses input.in in the current folder.
+    check_only = "--check" in sys.argv[1:]
     config_args = [arg for arg in sys.argv[1:] if not arg.startswith("--")]
-    config_path = Path(config_args[0]) if config_args else Path("prep.in")
+    config_path = Path(config_args[0]) if config_args else Path("input.in")
     config_path = config_path.resolve()
     config_dir = config_path.parent
     script_dir = Path(__file__).resolve().parent
 
     cfg = load_input_file(config_path)
 
-    input_pdb = cfg_path(get_value(cfg, "input", required=True), config_dir)
-    if input_pdb is None or not input_pdb.is_file():
-        raise FileNotFoundError(
-            "input must be one multi-frame PDB file, not a folder.\n"
-            f"Received: {input_pdb.resolve() if input_pdb is not None else input_pdb}"
-        )
-    rebase_output_dirs(input_pdb.parent)
+    # The output folder is made next to the input PDB.
+    input_pdb = cfg_path(get_value(cfg, "input", default=None), config_dir)
+    input_found = input_pdb is not None and input_pdb.is_file()
+    if input_found:
+        rebase_output_dirs(input_pdb.parent)
 
     configure_pipeline_helpers(SimpleNamespace(**{
         name: value
         for name, value in globals().items()
         if name.isupper()
     }))
+
+    # Every setting, checked now with the rules the steps use later. The
+    # problems are reported by run_preflight below, together with the rest
+    # of the start-up check; until then cfg holds only the usable values
+    # (defaults in place of bad ones). Without an input file there is no
+    # output folder to report into, so that stops here, listing them all.
+    setting_problems, cfg = check_settings(cfg, config_dir)
+    if not input_found:
+        raise diagnostics.StartupProblems(setting_problems, config_path.name)
 
     apply_user_config_overrides(cfg)
 
@@ -421,6 +590,21 @@ def main():
         log_path=(None if worker_mode else RUN_LOG),
         capture_stdout=not worker_mode,
     )
+    # The user's value, read again here: apply_user_config_overrides sets it
+    # inside lib/helpers.py, not in this module's CPU_WORKERS.
+    cpu_workers = max(1, int(get_value(cfg, "cpu_workers", "workers", default=CPU_WORKERS)))
+    diagnostics.configure(
+        results_dir=RESULTS_DIR,
+        config_path=config_path,
+        log_path=RUN_LOG,
+        verbose=verbose,
+        worker=worker_mode,
+        settings={
+            "version": __version__,
+            "input": str(input_pdb.resolve()),
+            "cpu_workers": cpu_workers,
+        },
+    )
 
     try:
         if not worker_mode:
@@ -428,6 +612,10 @@ def main():
             progress.notice(f"Output folder: {OUTPUT_ROOT}")
             if not verbose:
                 progress.notice(f"verbose: off -> full output goes to {RUN_LOG}")
+
+            # Temporary files an earlier, killed run could not clean up.
+            for stale in diagnostics.remove_stale_temp_frames(OUTPUT_ROOT, OUTPUT_DIR):
+                print(f"[cleanup] Removed a leftover temporary file from an earlier run: {stale}")
 
         model = str(get_value(cfg, "model", default="CG")).upper().strip()
 
@@ -457,28 +645,80 @@ def main():
 
         print(f"Resume from: step {resume_from_step} ({PIPELINE_STEPS.get(resume_from_step, 'unknown')})")
 
+        # Frames glued together (no END or ENDMDL between them) or frames of
+        # different sizes stop the run here, before anything reads the whole
+        # trajectory as one frame. Also run by --check. Cached in
+        # results/frame_check.json while the input file is unchanged.
+        frame_layout = get_or_check_frame_layout(input_pdb, RESULTS_DIR)
+
+        # Machine report, memory and disk estimates, and cheap checks for
+        # problems that would otherwise only show up later in the run. Shown
+        # on the terminal in both output modes. Warnings, except a run that
+        # cannot fit in memory even with cpu_workers: 1, which stops here.
+        diagnostics.run_preflight(
+            version=__version__,
+            cfg=cfg,
+            config_path=config_path,
+            input_pdb=input_pdb,
+            resume_from_step=resume_from_step,
+            cpu_workers=cpu_workers,
+            known_keys=KNOWN_CONFIG_KEYS | IGNORED_CONFIG_KEYS,
+            missing_inputs=missing_resume_inputs(cfg, resume_from_step),
+            run_plan=resource_plan(cfg, resume_from_step, model),
+            check_only=check_only,
+            frame_layout=frame_layout,
+            setting_problems=setting_problems,
+        )
+        if check_only:
+            diagnostics.mark_finished("checked")
+            return
+
+        # A run that resumes past Step 1 uses the atom_info.csv already on
+        # disk. Check it now, before anything is computed, so a row left
+        # UNKNOWN stops the run here instead of hours later in Step 4.
+        if not should_run_step(1, resume_from_step) and any(
+            should_run_step(s, resume_from_step) for s in (2, 3, 4)
+        ) and os.path.isfile(ATOM_CSV):
+            stop_if_atom_csv_has_problems(atom_csv_problems(ATOM_CSV))
+
         # Canonical per-frame box size (X, Y, Z), cached to results/box_size.csv.
         # Computed regardless of resume_from: Steps 2/5/7 can each be entered
         # directly without Step 1 having run this session, and all three need it.
         frame_box_xyz = get_or_build_frame_box_csv(input_pdb, RESULTS_DIR)
 
+        # Time, CPU, memory and disk of every step, reported as each one ends
+        # (see lib/performance.py).
+        performance.configure(
+            results_dir=RESULTS_DIR,
+            cpu_workers=cpu_workers,
+            frames=len(frame_box_xyz),
+            outputs=step_outputs(),
+            estimates=diagnostics.memory_estimates,
+        )
+
         temp_frames = None
         input_dir = None
-        step_times = {}  # {step_number: elapsed_seconds}, only for steps run this session
 
         if should_run_step(1, resume_from_step) or should_run_step(2, resume_from_step):
             if resume_from_step <= 2:
-                temp_frames = tempfile.TemporaryDirectory(prefix="pdb_frames_")
+                # Next to the output, not in the system temp folder: /tmp is
+                # often RAM-backed (tmpfs), where a multi-GB trajectory split
+                # into frames would be held in memory for the whole run.
+                temp_frames = tempfile.TemporaryDirectory(
+                    prefix=diagnostics.TEMP_FRAMES_PREFIX, dir=OUTPUT_ROOT
+                )
+                diagnostics.note_temp_dir(temp_frames.name)
                 input_dir = Path(temp_frames.name)
                 n_split = split_multiframe_pdb(input_pdb, input_dir, frame_prefix="frame")
                 print(f"Split multi-frame PDB into {n_split} temporary frame files: {input_dir}")
+                for text in diagnostics.split_frame_warnings(input_dir, FRAME_PATTERN):
+                    diagnostics.show(f"WARNING: {text}")
 
         if should_run_step(1, resume_from_step):
-            _t0 = time.perf_counter()
             # No frame loop to count: Step 1 reads one frame, so its bar is a
             # spinner rather than a fraction.
-            with progress.step(1, PIPELINE_STEPS[1]):
-                run_step1_atom_csv(
+            with performance.measure(1, PIPELINE_STEPS[1]), progress.step(1, PIPELINE_STEPS[1]):
+                atom_problems = run_step1_atom_csv(
                     cfg=cfg,
                     config_path=config_path,
                     config_dir=config_dir,
@@ -488,84 +728,96 @@ def main():
                     output_csv=output_csv,
                     model=model,
                 )
-            step_times[1] = time.perf_counter() - _t0
+            # Rows the force field could not fill in: the user fixes them in
+            # atom_info.csv and resumes from Step 2.
+            stop_if_atom_csv_has_problems(atom_problems)
 
         if should_run_step(2, resume_from_step):
             if input_dir is None:
                 raise RuntimeError("Internal error: Step 2 requires split temporary PDB frames.")
-            _t0 = time.perf_counter()
-            with progress.step(2, PIPELINE_STEPS[2]):
+            with performance.measure(2, PIPELINE_STEPS[2]), progress.step(2, PIPELINE_STEPS[2]):
                 run_step2_tiling_and_cutting(
                     input_dir=input_dir,
                     output_dir=output_dir,
                     tiled_dir=tiled_dir,
                     frame_box_xyz=frame_box_xyz,
                 )
-            step_times[2] = time.perf_counter() - _t0
+
+        # Steps 1-2 were the only readers of the split frames.
+        if temp_frames is not None:
+            temp_frames.cleanup()
+            temp_frames = None
+            diagnostics.note_temp_dir(None)
 
         if should_run_step(3, resume_from_step):
-            _t0 = time.perf_counter()
             # No progress.step here on purpose: Step 3 runs in a subprocess and
             # draws its own bar from inside, where the frame count is known.
-            run_step3_mesh_generation_with_failsafe(
-                config_path,
-                script_path=Path(__file__).resolve(),
-                worker_env=MESH_WORKER_ENV,
-                max_restarts=MESH_MAX_SEGFAULT_RESTARTS,
-            )
-            step_times[3] = time.perf_counter() - _t0
+            with performance.measure(3, PIPELINE_STEPS[3]):
+                run_step3_mesh_generation_with_failsafe(
+                    config_path,
+                    script_path=Path(__file__).resolve(),
+                    worker_env=MESH_WORKER_ENV,
+                    max_restarts=MESH_MAX_SEGFAULT_RESTARTS,
+                )
 
         if should_run_step(4, resume_from_step):
-            _t0 = time.perf_counter()
-            with progress.step(4, PIPELINE_STEPS[4]):
+            with performance.measure(4, PIPELINE_STEPS[4]), progress.step(4, PIPELINE_STEPS[4]):
                 run_step4_defect_finding()
-            step_times[4] = time.perf_counter() - _t0
 
         cluster_npz_dir = PRUNE_INPUT_NPZ_DIR
 
         if should_run_step(5, resume_from_step):
-            _t0 = time.perf_counter()
-            with progress.step(5, PIPELINE_STEPS[5]):
+            with performance.measure(5, PIPELINE_STEPS[5]), progress.step(5, PIPELINE_STEPS[5]):
                 cluster_npz_dir = run_step5_deduplication(
                     frame_box_xyz=frame_box_xyz,
                     min_triangle_count=min_triangle_count,
                 )
-            step_times[5] = time.perf_counter() - _t0
 
         if should_run_step(6, resume_from_step):
-            _t0 = time.perf_counter()
-            with progress.step(6, PIPELINE_STEPS[6]):
+            with performance.measure(6, PIPELINE_STEPS[6]), progress.step(6, PIPELINE_STEPS[6]):
                 run_step6_pruning(
                     cluster_npz_dir=cluster_npz_dir,
                     min_triangle_count=min_triangle_count,
                 )
-            step_times[6] = time.perf_counter() - _t0
 
         if should_run_step(7.1, resume_from_step):
-            _t0 = time.perf_counter()
-            with progress.step(7.1, PIPELINE_STEPS[7.1]):
+            with performance.measure(7.1, PIPELINE_STEPS[7.1]), progress.step(7.1, PIPELINE_STEPS[7.1]):
                 run_step7_fitting(cfg=cfg, frame_box_xyz=frame_box_xyz)
-            step_times[7.1] = time.perf_counter() - _t0
 
         if should_run_step(7.2, resume_from_step):
-            _t0 = time.perf_counter()
-            with progress.step(7.2, PIPELINE_STEPS[7.2]):
+            with performance.measure(7.2, PIPELINE_STEPS[7.2]), progress.step(7.2, PIPELINE_STEPS[7.2]):
                 run_step8_layers(cfg)
-            step_times[7.2] = time.perf_counter() - _t0
 
         if should_run_step(7.3, resume_from_step):
-            _t0 = time.perf_counter()
-            with progress.step(7.3, PIPELINE_STEPS[7.3]):
+            with performance.measure(7.3, PIPELINE_STEPS[7.3]), progress.step(7.3, PIPELINE_STEPS[7.3]):
                 run_step9_curvature_cfg(cfg)
-            step_times[7.3] = time.perf_counter() - _t0
 
         run_post_pipeline_cleanup()
 
-        write_step_timings_txt(step_times, RESULTS_DIR)
+        summary_path = performance.write_summary()
+        if summary_path is not None:
+            progress.notice(f"Performance summary: {summary_path}")
 
+        diagnostics.mark_finished()
         progress.notice("🎉 Full pipeline finished successfully.")
     finally:
         progress.close()
+
+
+def main():
+    """Run the pipeline, and turn anything that goes wrong into a plain report.
+
+    Every exception ends up in diagnostics.handle_failure, which records
+    what failed and where (results/run_status.json, traceback in
+    results/run.log). The supervisor process then prints one report with
+    the likely cause, what to try, and how to resume.
+    """
+    try:
+        run_pipeline()
+    except SystemExit:
+        raise
+    except BaseException as exc:
+        sys.exit(diagnostics.handle_failure(exc))
 
 
 if __name__ == "__main__":

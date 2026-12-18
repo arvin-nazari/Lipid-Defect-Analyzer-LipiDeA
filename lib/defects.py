@@ -159,7 +159,7 @@ def assign_beads_to_triangles_kNN(
                leaflets' triangle centroids concatenated.
     k:         number of nearest triangles each bead is assigned to
                (DEFECT_TRI_K in main.py, user-facing as triangle_kd_tree
-               in prep.in).
+               in input.in).
     Returns: {triangle_index: [bead_index, ...]}, only for triangles that
              received at least one candidate bead.
     """
@@ -327,6 +327,9 @@ def load_atom_table_csv(csv_path):
     van der Waals radius to every bead in the frame, keyed by exactly the
     same (resname, atom_name) pairs write_atom_info_csv wrote in Step 1.
 
+    Rows flagged "i" (ignore) may leave vdw_radius blank -- those beads are
+    dropped before classification, so their radius is never read.
+
     csv_path: path to results/atom_info.csv.
     Returns: {(resname, atom_name): {"flag": str, "vdw_radius": float}}
     """
@@ -337,7 +340,7 @@ def load_atom_table_csv(csv_path):
             res = row["resname"].strip()
             name = row["atom_name"].strip()
             flag = row["flag"].strip().lower()
-            rA = float(row["vdw_radius"])
+            rA = 0.0 if flag == "i" else float(row["vdw_radius"])
             atom_table[(res, name)] = {"flag": flag, "vdw_radius": rA}
     return atom_table
 

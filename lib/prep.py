@@ -18,7 +18,9 @@ shared by Steps 2, 5, and 7.
 
 import csv
 import glob
+import hashlib
 import io
+import json
 import os
 import tempfile
 from collections import Counter
@@ -26,8 +28,17 @@ from concurrent.futures import ProcessPoolExecutor, as_completed
 from contextlib import redirect_stdout
 from pathlib import Path
 from . import progress
+from . import diagnostics
 # ATOM and HETATM are both treated as real atoms everywhere in this module.
 ATOM_RECORDS = {"ATOM", "HETATM"}
+
+# Records that end a frame in a multi-frame PDB. Programs differ: VMD writes
+# END after every frame, GROMACS ENDMDL, MDAnalysis ENDMDL plus one END at the
+# end of the file, others both. A marker closes a frame only if that frame
+# has atoms, so "ENDMDL" followed by "END" (or the reverse) is one frame, not
+# two. lib/estimate.py (scan_input) and lib/diagnostics.py
+# (_first_frame_names) use the same two records.
+FRAME_END_RECORDS = {"END", "ENDMDL"}
 
 # ==================================================
 # Shared helpers
@@ -45,7 +56,7 @@ def normalize_resname(resname, model):
 
 
 def parse_neutral_resnames(values, model):
-    """Normalize the neutral-lipid names from prep.in's `neutral` key.
+    """Normalize the neutral-lipid names from input.in's `neutral` key.
 
     Neutral lipids (TAG, DAG, ...) get flag "n" in atom_info.csv, which
     Step 4 uses to tell a neutral-lipid-dominant defect from a
@@ -66,20 +77,24 @@ def parse_neutral_resnames(values, model):
 
     return neutral
 
-def auto_flag_from_residue_and_atom_type(resname, atom_type, neutral_resnames):
-    """Assign the head/tail/neutral flag written into atom_info.csv.
+def auto_flag_from_residue_and_atom_type(resname, atom_type, neutral_resnames, ignore_resnames=()):
+    """Assign the ignore/head/tail/neutral flag written into atom_info.csv.
 
-        residue listed in prep.in's `neutral` key -> "n"
-        force-field atom_type starts with C       -> "t"
-        everything else                           -> "h"
+        residue listed in main.py's IGNORE_RESNAMES -> "i"
+        residue listed in input.in's `neutral` key   -> "n"
+        force-field atom_type starts with C         -> "t"
+        everything else                             -> "h"
 
-    Neutral overrides atom_type: a TAG bead is "n" even though its type
-    starts with C.
+    Ignore overrides everything, and neutral overrides atom_type: a TAG
+    bead is "n" even though its type starts with C.
 
-    Returns: "n", "t", or "h".
+    Returns: "i", "n", "t", or "h".
     """
     rname = (resname or "").strip().upper()
     atype = (atom_type or "").strip().upper()
+
+    if rname in ignore_resnames:
+        return IGNORE_FLAG
 
     if rname in neutral_resnames:
         return "n"
@@ -88,6 +103,65 @@ def auto_flag_from_residue_and_atom_type(resname, atom_type, neutral_resnames):
         return "t"
 
     return "h"
+
+
+# ==================================================
+# Ignore mask ("i" flag in atom_info.csv)
+# ==================================================
+# "i" is assigned by Step 1 to every residue in main.py's IGNORE_RESNAMES,
+# and the user can also write it into results/atom_info.csv by hand.
+# Every (resname, atom_name) pair flagged "i"
+# is dropped from each frame before Steps 2, 3, and 4 see it, so it never
+# covers a triangle, supports a mesh edge, or reaches LeafletFinder.
+# The per-frame box (results/box_size.csv: CRYST1, or the bounding box of
+# ALL atoms) and the Step 2 cut center are not affected: they describe the
+# simulation cell, not the beads being analyzed.
+
+IGNORE_FLAG = "i"
+
+
+def load_ignored_pairs(csv_path):
+    """Return the set of (resname, atom_name) pairs flagged "i" in atom_info.csv.
+
+    Names are stripped and compared exactly, the same way Step 4 matches
+    PDB beads to CSV rows. A missing CSV means nothing is ignored.
+    """
+    csv_path = Path(csv_path)
+    if not csv_path.is_file():
+        return set()
+
+    ignored = set()
+    with csv_path.open("r", newline="", encoding="utf-8-sig") as f:
+        for row in csv.DictReader(f):
+            if (row.get("flag") or "").strip().lower() == IGNORE_FLAG:
+                ignored.add((row["resname"].strip(), row["atom_name"].strip()))
+    return ignored
+
+
+def drop_ignored_atoms(atoms, ignored_pairs, res_key="res_name", name_key="atom_name"):
+    """Remove atoms whose (resname, atom_name) pair is in ignored_pairs.
+
+    res_key/name_key name the atom-dict fields to match on, since prep.py's
+    parse_pdb ("resName"/"name") and the Step 3/4 parsers ("res_name"/
+    "atom_name") use different keys.
+
+    Returns: (kept_atoms, n_dropped)
+    """
+    if not ignored_pairs:
+        return atoms, 0
+
+    kept = [
+        a for a in atoms
+        if (str(a.get(res_key, "")).strip(), str(a.get(name_key, "")).strip()) not in ignored_pairs
+    ]
+    return kept, len(atoms) - len(kept)
+
+
+def format_ignored_pairs(ignored_pairs):
+    """Format ignored pairs for a step header, e.g. "W:W, ION:NA" or "none"."""
+    if not ignored_pairs:
+        return "none"
+    return ", ".join(f"{res}:{name}" for res, name in sorted(ignored_pairs))
 
 
 
@@ -113,37 +187,325 @@ def _frame_idx_from_split_filename(path, frame_prefix):
     return int(stem[len(prefix):])
 
 
+# Largest amount (Å) the atom bounding box may exceed a frame's CRYST1 box in
+# x or y and still count as atom-wrapped. Wrapping by atom keeps every atom
+# inside [0, L), so the bounding box lands within rounding of L. Wrapping by
+# molecule (GROMACS -pbc mol, cpptraj autoimage) lets whole molecules hang past
+# the edge: ~20 Å for an all-atom bilayer, far too much to tile with.
+BBOX_WRAP_TOL = 1.0
+
+# Values of the box_size.csv source column.
+BOX_SOURCE_CRYST1 = "c1"                # the frame's own CRYST1
+BOX_SOURCE_INHERITED = "c1_based"   # last CRYST1 from an earlier frame
+BOX_SOURCE_BBOX = "bbox"                    # atom bounding box
+
+
+def _parse_cryst1_lengths(line):
+    """Return (Lx, Ly, Lz) from a CRYST1 line, or None if it cannot be read."""
+    try:
+        return (float(line[6:15]), float(line[15:24]), float(line[24:33]))
+    except ValueError:
+        return None
+
+
+def _notice_inherited_boxes(n_inherited, n_frames):
+    """Warn, in both output modes, that some frames reuse an earlier CRYST1."""
+    progress.notice(
+        f"[box_size] WARNING: {n_inherited} of {n_frames} frame(s) have no CRYST1 of their own "
+        "and the trajectory is wrapped by molecule, so they reuse the last CRYST1 seen. "
+        "If the box changes during the run (NPT), the 3x3 tile seams in those frames are "
+        "off by that change. Write a CRYST1 for every frame to fix this "
+        "(see 'Box size per frame' in 0README.md)."
+    )
+
+
+# ==================================================
+# Frame layout check (start-up)
+# ==================================================
+# Two input mistakes that the rest of the pipeline cannot see:
+#
+#   Frames glued together. With no END or ENDMDL between frames, the whole
+#   trajectory is read as one huge frame; Step 2 then tiles it 3 x 3 and
+#   the machine runs out of memory. Inside one real frame every atom appears
+#   once, so atom 1's record (PDB columns 7-27: serial, name, residue name,
+#   chain, residue number) coming back, with the atoms after it repeating
+#   the start of the frame, means a second frame started there.
+#
+#   Frames of different sizes. A frame cut short (an interrupted export, a
+#   full disk) or with atoms missing is analysed like any other and skews
+#   the averages; a half frame gave a defect coverage above 100% in tests.
+#
+# Both are found in one streaming pass that keeps only the first atoms of
+# the current frame, so a glued file stops within its first frame however
+# big it is. The result is cached in results/frame_check.json.
+
+GLUE_CONFIRM_ATOMS = 100    # atoms after atom 1 that must repeat the start of the frame
+PDB_NUMBERING_WRAP = 99_999 # past this many atoms GROMACS wraps the serial (and resid) numbers
+GLUE_MAX_MOVE = 15.0        # Å; past the wrap, the repeated atoms must sit this close (median)
+                            # to their first copy to count as the same atoms one frame later
+FRAME_CHECK_FILE = "frame_check.json"
+
+_ATOM_RECORDS_B = {r.encode() for r in ATOM_RECORDS}
+_FRAME_END_RECORDS_B = {r.encode() for r in FRAME_END_RECORDS}
+
+
+def _xyz_bytes(line):
+    """(x, y, z) of an ATOM/HETATM line read in binary, or None."""
+    try:
+        return float(line[30:38]), float(line[38:46]), float(line[46:54])
+    except ValueError:
+        return None
+
+
+def _distance(a, b):
+    if a is None or b is None:
+        return None
+    return ((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2) ** 0.5
+
+
+def _atom_label(key):
+    """'serial 1, NC3 POPC 1' from PDB columns 7-27 (bytes)."""
+    text = key.decode("ascii", "replace")
+    serial = text[0:5].strip()
+    name = text[6:10].strip()
+    resname = text[11:15].strip()
+    resid = text[16:20].strip()
+    return f"serial {serial}, {name} {resname} {resid}".strip()
+
+
+def scan_frame_layout(input_pdb):
+    """Read every frame of a multi-frame PDB once: atoms per frame, and glued frames.
+
+    Frame boundaries follow split_multiframe_pdb: END or ENDMDL ends a frame
+    once it has atoms (ENDMDL + END counts once), MODEL is ignored.
+
+    Returns: dict with
+        counts          atoms in each frame, in order (stops early if glued)
+        glued           None, or dict(frame, repeat_at, atom, median_move, certain)
+                        certain=False only past PDB_NUMBERING_WRAP atoms, where the
+                        repeat may be wrapped numbering in one large frame.
+        cryst1_frames   how many frames carry a readable CRYST1 (box) line. As in
+                        read_per_frame_xyz_box, a CRYST1 belongs to the frame
+                        whose end marker follows it.
+    """
+    counts = []
+    glued = None
+    cryst1_frames = 0
+    has_cryst1 = False
+    n = 0
+    first_keys = []         # PDB columns 7-27 of the first atoms of this frame
+    first_xyz = []
+    res0 = None
+    multi_res = False       # more than one residue seen in this frame so far
+    cand = None             # [start index, atoms matched, moves, multi_res at start]
+
+    with open(input_pdb, "rb") as fh:
+        for line in fh:
+            rec = line[:6].strip()
+            if rec in _FRAME_END_RECORDS_B:
+                if n:
+                    counts.append(n)
+                    cryst1_frames += has_cryst1
+                    n = 0
+                    has_cryst1 = False
+                    first_keys, first_xyz = [], []
+                    res0, multi_res, cand = None, False, None
+                continue
+            if rec == b"CRYST1":
+                if _parse_cryst1_lengths(line.decode("ascii", "replace")) is not None:
+                    has_cryst1 = True
+                continue
+            if rec not in _ATOM_RECORDS_B:
+                continue
+
+            key = line[6:27]
+            if cand is not None:
+                k = cand[1]
+                if key == first_keys[k]:
+                    cand[2].append(_distance(_xyz_bytes(line), first_xyz[k]))
+                    cand[1] = k + 1
+                    if cand[1] == len(first_keys):
+                        start, _, moves, multi = cand
+                        cand = None
+                        moves = sorted(m for m in moves if m is not None)
+                        median = moves[len(moves) // 2] if moves else float("nan")
+                        # A repeat after a single residue is a tool that writes the
+                        # same serial and residue number for every atom, not a frame.
+                        if multi:
+                            certain = start <= PDB_NUMBERING_WRAP or median < GLUE_MAX_MOVE
+                            found = {
+                                "frame": len(counts), "repeat_at": start + 1,
+                                "atom": _atom_label(first_keys[0]),
+                                "median_move": median, "certain": certain,
+                            }
+                            if certain:
+                                return {"counts": counts, "glued": found,
+                                        "cryst1_frames": cryst1_frames}
+                            if glued is None:
+                                glued = found
+                else:
+                    cand = None
+            if cand is None and n and first_keys and key == first_keys[0]:
+                cand = [n, 1, [_distance(_xyz_bytes(line), first_xyz[0])], multi_res]
+            # Keep the first atoms in step with their position in the frame.
+            if len(first_keys) == n and n < GLUE_CONFIRM_ATOMS and not (cand and cand[0] == n):
+                first_keys.append(key)
+                first_xyz.append(_xyz_bytes(line))
+            if not multi_res:
+                res = line[17:27]
+                if res0 is None:
+                    res0 = res
+                elif res != res0:
+                    multi_res = True
+            n += 1
+    if n:
+        counts.append(n)
+        cryst1_frames += has_cryst1
+    return {"counts": counts, "glued": glued, "cryst1_frames": cryst1_frames}
+
+
+def check_frame_layout(input_pdb):
+    """Stop on glued frames or frames of different sizes; describe the trajectory otherwise.
+
+    Raises: ValueError with a message for the user when frames are glued
+            together, or when frames do not all have the same atom count.
+    Returns: dict frames, atoms (atoms per frame), possibly_glued (None or
+             the text of a warning: a repeat that may be wrapped numbering),
+             cryst1_frames (frames with a CRYST1 box line).
+    """
+    name = Path(input_pdb).name
+    scan = scan_frame_layout(input_pdb)
+    counts, glued = scan["counts"], scan["glued"]
+
+    if glued is not None and glued["certain"]:
+        per_frame = glued["repeat_at"] - 1
+        raise ValueError(
+            f"{name} looks like several frames with no END or ENDMDL between them. "
+            f"In frame {glued['frame']}, atom 1 ({glued['atom']}) comes back at atom "
+            f"{glued['repeat_at']:,}, so each frame probably has {per_frame:,} atoms. "
+            "Read like this, the frames become one huge frame, which can use up all the memory "
+            "of the machine. Write END after every frame (see 'Writing the PDB' in "
+            "0README.md) and run again."
+        )
+    if not counts:
+        raise ValueError(f"No frames with ATOM/HETATM records found in {input_pdb}")
+
+    usual, n_usual = Counter(counts).most_common(1)[0]
+    odd = [(i, c) for i, c in enumerate(counts) if c != usual]
+    if odd:
+        shown = ", ".join(f"frame {i} has {c:,}" for i, c in odd[:5])
+        more = f" (and {len(odd) - 5} more)" if len(odd) > 5 else ""
+        last = len(counts) - 1
+        hint = (
+            " The last frame is short: the export was probably interrupted or the disk filled up."
+            if len(odd) == 1 and odd[0][0] == last and odd[0][1] < usual else ""
+        )
+        raise ValueError(
+            f"The frames of {name} do not all have the same number of atoms: {n_usual:,} of the "
+            f"{len(counts):,} frames have {usual:,}, but {shown}{more}.{hint} A frame with "
+            "atoms missing or extra is analysed like the others and skews the results. Write "
+            "the trajectory again (see 'Writing the PDB' in 0README.md), or leave those "
+            "frames out, and run again."
+        )
+
+    possibly = None
+    if glued is not None:
+        possibly = (
+            f"In frame {glued['frame']} of {name}, atom 1 ({glued['atom']}) comes back at atom "
+            f"{glued['repeat_at']:,}. PDB numbering starts again after 99,999 atoms, so in a "
+            "frame this large that can be normal. If the file holds several frames with no END "
+            "or ENDMDL between them, stop the run and write END after every frame."
+        )
+    return {"frames": len(counts), "atoms": usual, "possibly_glued": possibly,
+            "cryst1_frames": scan["cryst1_frames"]}
+
+
+def get_or_check_frame_layout(input_pdb, results_dir):
+    """check_frame_layout, cached in results/frame_check.json for an unchanged input file.
+
+    The cache is used only when the input path, size and modification time
+    all match, so a new or edited PDB is always checked again.
+    """
+    input_pdb = Path(input_pdb).resolve()
+    stat = input_pdb.stat()
+    stamp = {"input": str(input_pdb), "size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
+    cache = Path(results_dir) / FRAME_CHECK_FILE
+    try:
+        with cache.open("r", encoding="utf-8") as f:
+            saved = json.load(f)
+        # A cache from before cryst1_frames was recorded is checked again.
+        if all(saved.get(k) == v for k, v in stamp.items()) and "cryst1_frames" in saved:
+            print(f"[frame check] {input_pdb.name} unchanged since the last check: "
+                  f"{saved['frames']:,} frame(s) of {saved['atoms']:,} atoms.")
+            return {k: saved.get(k) for k in ("frames", "atoms", "possibly_glued", "cryst1_frames")}
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+
+    result = check_frame_layout(input_pdb)
+    print(f"[frame check] {input_pdb.name}: {result['frames']:,} frame(s) of "
+          f"{result['atoms']:,} atoms each, no frames glued together.")
+    try:
+        Path(results_dir).mkdir(parents=True, exist_ok=True)
+        with cache.open("w", encoding="utf-8") as f:
+            json.dump({**stamp, **result}, f, indent=1)
+    except OSError:
+        pass
+    return result
+
+
 def read_per_frame_xyz_box(input_pdb):
-    """Return {frame_idx: (Lx, Ly, Lz)} for every frame in a multi-frame PDB.
+    """Return per-frame periodic box lengths for every frame in a multi-frame PDB.
 
-    Box size is the atom-coordinate bounding box for that frame (max - min
-    per axis)
+    Step 2 tiles each frame by its box lengths, so they must be the periodic
+    box itself, not the extent of the atoms. Per frame, in order:
 
+      1. The frame's own CRYST1 record. Exact.
+      2. No CRYST1 of its own (e.g. cpptraj writes one CRYST1 for the whole
+         file) and the trajectory is atom-wrapped: the atom bounding box
+         (max - min per axis), which then sits within rounding of the box
+         and follows it through NPT.
+      3. No CRYST1 of its own and the trajectory is molecule-wrapped: the
+         bounding box overshoots the box by the molecules hanging past its
+         edge, so the last CRYST1 seen is reused instead, with a warning.
+
+    Atom- vs molecule-wrapped is decided once, from the frames that carry
+    their own CRYST1: wrapped by atom if the bounding box never exceeds
+    CRYST1 by more than BBOX_WRAP_TOL in x or y. A file with no CRYST1 at all
+    falls back to the bounding box everywhere.
 
     Frame boundaries follow the same convention as split_multiframe_pdb --
-    a bare END delimits frames, while MODEL/ENDMDL are skipped rather than
-    treated as boundaries. That is what keeps frame_idx here identical to
-    frame_idx everywhere else in the pipeline.
+    END or ENDMDL (FRAME_END_RECORDS) ends a frame once it has atoms, so a
+    frame closed by both ENDMDL and END counts once; MODEL is skipped. A
+    CRYST1 belongs to the frame whose end marker follows it. That is what
+    keeps frame_idx here identical to frame_idx everywhere else in the
+    pipeline.
 
     input_pdb: path to the multi-frame trajectory PDB.
-    Returns:   dict {frame_idx: (Lx, Ly, Lz)} in Angstroms.
+    Returns:   (boxes, sources) -- dict {frame_idx: (Lx, Ly, Lz)} in
+               Angstroms, and dict {frame_idx: BOX_SOURCE_*}.
     """
     input_pdb = Path(input_pdb)
 
-    boxes = {}
+    bboxes = {}
+    own_cryst1 = {}       # frame_idx -> (Lx, Ly, Lz), only frames carrying one
+    inherited = {}        # frame_idx -> last CRYST1 seen before this frame
     frame_idx = 0
+    frame_cryst1 = None
+    last_cryst1 = None
     xs = []
     ys = []
     zs = []
 
     def finalize_frame():
-        nonlocal frame_idx
+        nonlocal frame_idx, last_cryst1
         if not xs:
             return
-        lx = max(xs) - min(xs)
-        ly = max(ys) - min(ys)
-        lz = max(zs) - min(zs)
-        boxes[frame_idx] = (lx, ly, lz)
+        bboxes[frame_idx] = (max(xs) - min(xs), max(ys) - min(ys), max(zs) - min(zs))
+        if frame_cryst1 is not None:
+            own_cryst1[frame_idx] = frame_cryst1
+            last_cryst1 = frame_cryst1
+        elif last_cryst1 is not None:
+            inherited[frame_idx] = last_cryst1
         frame_idx += 1
 
     with input_pdb.open("r", encoding="utf-8", errors="replace") as fh:
@@ -151,12 +513,25 @@ def read_per_frame_xyz_box(input_pdb):
             line = raw.rstrip("\n")
             rec = line[:6].strip()
 
-            if rec == "END":
-                finalize_frame()
-                xs, ys, zs = [], [], []
+            if rec in FRAME_END_RECORDS:
+                # No atoms since the last marker: the second half of an
+                # ENDMDL + END pair (or a stray marker). Same frame, so
+                # keep its CRYST1.
+                if xs:
+                    finalize_frame()
+                    xs, ys, zs = [], [], []
+                    frame_cryst1 = None
                 continue
 
-            if rec in {"MODEL", "ENDMDL"}:
+            if rec == "MODEL":
+                continue
+
+            if rec == "CRYST1":
+                lengths = _parse_cryst1_lengths(line)
+                if lengths is None:
+                    print(f"[warn] Could not parse CRYST1 in {input_pdb}: {line!r}")
+                else:
+                    frame_cryst1 = lengths
                 continue
 
             if rec in ATOM_RECORDS:
@@ -166,18 +541,54 @@ def read_per_frame_xyz_box(input_pdb):
                     zs.append(float(line[46:54]))
                 except ValueError:
                     continue
-            # Every other record (CRYST1, REMARK, TITLE, ...) is ignored --
-            # box size comes purely from atom coordinates.
 
-    # A final frame with no trailing END still counts. split_multiframe_pdb
+    # A final frame with no end marker still counts. split_multiframe_pdb
     # handles this same edge case the same way.
     finalize_frame()
 
-    if not boxes:
+    if not bboxes:
         raise ValueError(f"No frames with ATOM/HETATM records found in {input_pdb}")
 
-    print(f"[box_size] Read {len(boxes)} frame box(es) from {input_pdb} (atom bounding box, text scan).")
-    return boxes
+    # How far the bounding box overshoots CRYST1, over every frame that has one.
+    overshoot = max(
+        (
+            max(bboxes[f][0] - c[0], bboxes[f][1] - c[1])
+            for f, c in own_cryst1.items()
+        ),
+        default=None,
+    )
+    atom_wrapped = overshoot is None or overshoot <= BBOX_WRAP_TOL
+
+    boxes = {}
+    sources = {}
+    for f in sorted(bboxes):
+        if f in own_cryst1:
+            boxes[f], sources[f] = own_cryst1[f], BOX_SOURCE_CRYST1
+        elif f in inherited and not atom_wrapped:
+            boxes[f], sources[f] = inherited[f], BOX_SOURCE_INHERITED
+        else:
+            boxes[f], sources[f] = bboxes[f], BOX_SOURCE_BBOX
+
+    counts = Counter(sources.values())
+    print(
+        f"[box_size] Read {len(boxes)} frame box(es) from {input_pdb}: "
+        f"{counts[BOX_SOURCE_CRYST1]} from the frame's own CRYST1, "
+        f"{counts[BOX_SOURCE_INHERITED]} reusing an earlier CRYST1, "
+        f"{counts[BOX_SOURCE_BBOX]} from the atom bounding box."
+    )
+    if overshoot is None:
+        print("[box_size] No CRYST1 in the input: every frame's box is estimated from its atoms "
+              "(largest minus smallest x, y and z).")
+    else:
+        print(
+            f"[box_size] Atom bounding box exceeds CRYST1 by up to {overshoot:.3f} Å in x/y -> "
+            f"trajectory treated as {'atom' if atom_wrapped else 'molecule'}-wrapped "
+            f"(tolerance {BBOX_WRAP_TOL:.1f} Å)."
+        )
+    if counts[BOX_SOURCE_INHERITED]:
+        _notice_inherited_boxes(counts[BOX_SOURCE_INHERITED], len(boxes))
+
+    return boxes, sources
 
 def get_or_build_frame_box_csv(input_pdb, results_dir):
     """Load results/box_size.csv, or compute and write it if absent.
@@ -187,6 +598,10 @@ def get_or_build_frame_box_csv(input_pdb, results_dir):
     messages in Steps 2 and 5 tell the user to do when a cached CSV does not
     cover every frame the run needs (usually a leftover from a different
     input PDB).
+
+    The source column records where each box came from (see
+    read_per_frame_xyz_box). A cache without it predates the CRYST1 box
+    source and holds atom bounding boxes, so it is rebuilt.
 
     input_pdb:   path to the multi-frame trajectory PDB.
     results_dir: folder holding box_size.csv; created if missing.
@@ -198,31 +613,42 @@ def get_or_build_frame_box_csv(input_pdb, results_dir):
 
     if csv_path.is_file():
         boxes = {}
+        sources = {}
         with csv_path.open("r", newline="", encoding="utf-8") as f:
             reader = csv.DictReader(f)
-            for row in reader:
-                try:
-                    frame = int(row["frame"])
-                    lx = float(row["X(AA)"])
-                    ly = float(row["Y(AA)"])
-                    lz = float(row["Z(AA)"])
-                except (KeyError, TypeError, ValueError) as exc:
-                    raise ValueError(f"Malformed row in {csv_path}: {row!r}") from exc
-                boxes[frame] = (lx, ly, lz)
-        if not boxes:
-            raise ValueError(f"{csv_path} exists but has no frame rows.")
-        print(f"[box_size] Loaded {len(boxes)} frame box(es) from cache: {csv_path}")
-        return boxes
+            legacy = "source" not in (reader.fieldnames or [])
+            if not legacy:
+                for row in reader:
+                    try:
+                        frame = int(row["frame"])
+                        lx = float(row["X(AA)"])
+                        ly = float(row["Y(AA)"])
+                        lz = float(row["Z(AA)"])
+                    except (KeyError, TypeError, ValueError) as exc:
+                        raise ValueError(f"Malformed row in {csv_path}: {row!r}") from exc
+                    boxes[frame] = (lx, ly, lz)
+                    sources[frame] = row["source"]
+        if legacy:
+            print(f"[box_size] {csv_path} has no source column (atom bounding-box cache) -- rebuilding.")
+        else:
+            if not boxes:
+                raise ValueError(f"{csv_path} exists but has no frame rows.")
+            print(f"[box_size] Loaded {len(boxes)} frame box(es) from cache: {csv_path}")
+            n_inherited = sum(s == BOX_SOURCE_INHERITED for s in sources.values())
+            if n_inherited:
+                _notice_inherited_boxes(n_inherited, len(boxes))
+            return boxes
+    else:
+        print(f"[box_size] {csv_path} not found -- computing per-frame box sizes now.")
 
-    print(f"[box_size] {csv_path} not found -- computing per-frame box sizes now.")
-    boxes = read_per_frame_xyz_box(input_pdb)
+    boxes, sources = read_per_frame_xyz_box(input_pdb)
 
     with csv_path.open("w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
-        writer.writerow(["frame", "X(AA)", "Y(AA)", "Z(AA)"])
+        writer.writerow(["frame", "X(AA)", "Y(AA)", "Z(AA)", "source"])
         for frame in sorted(boxes):
             lx, ly, lz = boxes[frame]
-            writer.writerow([frame, f"{lx:.4f}", f"{ly:.4f}", f"{lz:.4f}"])
+            writer.writerow([frame, f"{lx:.4f}", f"{ly:.4f}", f"{lz:.4f}", sources[frame]])
 
     print(f"[box_size] Wrote {len(boxes)} frame box(es) to {csv_path}")
     return boxes
@@ -841,49 +1267,254 @@ def build_radii_map(model, radius_folder):
     raise ValueError(f"Unknown model: {model!r}. Expected 'AA' or 'CG'.")
 
 
-def write_atom_info_csv(pdb_file, output_csv, model, type_folder, radius_folder, neutral_resnames):
+def write_atom_info_csv(pdb_file, output_csv, model, type_folder, radius_folder, neutral_resnames,
+                        ignore_resnames=None):
     """Build results/atom_info.csv: one row per unique (resname, atom_name).
 
     Columns: resname, atom_name, atom_type, vdw_radius, flag.
     atom_type is "UNKNOWN" and vdw_radius is blank when no force-field file
-    defines that (resname, atom_name) pair -- Step 4 treats UNKNOWN beads as
-    non-covering, so an unexpectedly high UNKNOWN count usually means the
-    wrong type_folder or radius_folder was given. User should always check the file.
+    defines that (resname, atom_name) pair. Step 4 cannot use such a row, so
+    the pipeline stops after Step 1 until it is filled in or flagged "i"
+    (see atom_csv_problems).
 
-    Returns: (counts, unknown_rows, n_pairs, ff_files_used)
-        counts:        Counter of flag -> row count ("h"/"t"/"n").
-        unknown_rows:  list of (resname, atom_name) that hit UNKNOWN.
-        n_pairs:       total unique pairs written.
-        ff_files_used: from build_radii_map -- see its docstring.
+    Residues in ignore_resnames (main.py's IGNORE_RESNAMES, normalized) are
+    flagged "i" automatically. Two things are carried over from an existing
+    output_csv, for every pair that still occurs, so rebuilding it does not
+    undo the user's own edits:
+      - "i" flags. Because of that, removing a residue from IGNORE_RESNAMES
+        does not un-ignore it until its row is changed back in the CSV (or
+        the CSV is deleted).
+      - atom_type, vdw_radius and flag of a row the force field leaves
+        UNKNOWN but the user filled in by hand (a residue in `neutral` is
+        still flagged "n").
+
+    Returns: (counts, unknown_rows, n_pairs, ff_files_used, carried_ignored, carried_filled)
+        counts:          Counter of flag -> row count ("h"/"t"/"n"/"i").
+        unknown_rows:    list of (resname, atom_name) that hit UNKNOWN, are
+                         not ignored and were not filled in by hand.
+        n_pairs:         total unique pairs written.
+        ff_files_used:   from build_radii_map -- see its docstring.
+        carried_ignored: list of (resname, atom_name) that are "i" only
+                         because the existing CSV said so, not because of
+                         ignore_resnames.
+        carried_filled:  list of (resname, atom_name) whose hand-filled
+                         values were kept from the existing CSV.
     """
     pairs = unique_pairs_from_pdb(pdb_file, model)
     types = build_types_map(model, type_folder)
     radii, ff_file_used = build_radii_map(model, radius_folder)
+    kept_ignored = load_ignored_pairs(output_csv)
+    old_rows = read_atom_csv_rows(output_csv)
+    ignore_resnames = set(ignore_resnames or ())
 
     counts = Counter()
     unknown_rows = []
+    carried_ignored = []
+    carried_filled = []
 
     output_csv.parent.mkdir(parents=True, exist_ok=True)
     with output_csv.open("w", encoding="utf-8", newline="") as out:
         writer = csv.writer(out)
-        writer.writerow(["resname", "atom_name", "atom_type", "vdw_radius", "flag"])
+        writer.writerow(list(ATOM_CSV_COLUMNS))
 
         for resname, atom_name in pairs:
-            atom_type = types.get(resname, {}).get(atom_name, "UNKNOWN")
-            vdw_radius = radii.get(atom_type) if atom_type != "UNKNOWN" else None
+            atom_type = types.get(resname, {}).get(atom_name, UNKNOWN_ATOM_TYPE)
+            vdw_radius = radii.get(atom_type) if atom_type != UNKNOWN_ATOM_TYPE else None
             flag = auto_flag_from_residue_and_atom_type(
                 resname=resname,
                 atom_type=atom_type,
                 neutral_resnames=neutral_resnames,
+                ignore_resnames=ignore_resnames,
             )
+            if flag != IGNORE_FLAG and (resname, atom_name) in kept_ignored:
+                flag = IGNORE_FLAG
+                carried_ignored.append((resname, atom_name))
+
+            old = old_rows.get((resname, atom_name))
+            if (
+                atom_type == UNKNOWN_ATOM_TYPE
+                and flag != IGNORE_FLAG
+                and old is not None
+                and not _row_problems(old)
+            ):
+                atom_type = old["atom_type"]
+                vdw_radius = old["vdw_radius"]
+                # The hand-set flag, except that `neutral` still wins, as it
+                # does for every other row.
+                flag = "n" if resname in neutral_resnames else old["flag"].lower()
+                carried_filled.append((resname, atom_name))
 
             writer.writerow([resname, atom_name, atom_type, vdw_radius, flag])
             counts[flag] += 1
 
-            if atom_type == "UNKNOWN":
+            if atom_type == UNKNOWN_ATOM_TYPE and flag != IGNORE_FLAG:
                 unknown_rows.append((resname, atom_name))
 
-    return counts, unknown_rows, len(pairs), ff_file_used
+    return counts, unknown_rows, len(pairs), ff_file_used, carried_ignored, carried_filled
+
+
+# ==================================================
+# Checking atom_info.csv
+# ==================================================
+# Step 4 needs a van der Waals radius and a head/tail/neutral flag for every
+# bead it keeps. A row the force field could not fill in (atom_type UNKNOWN,
+# vdw_radius blank) would stop Step 4 hours into a run, so the pipeline
+# checks the CSV right after Step 1 instead, and again before Step 2 when a
+# run resumes past Step 1.
+
+ATOM_CSV_COLUMNS = ("resname", "atom_name", "atom_type", "vdw_radius", "flag")
+UNKNOWN_ATOM_TYPE = "UNKNOWN"
+ATOM_CSV_FLAGS = ("h", "t", "n", IGNORE_FLAG)
+
+
+def read_atom_csv_rows(csv_path):
+    """Return {(resname, atom_name): row} from atom_info.csv, values stripped. {} if missing or unreadable."""
+    csv_path = Path(csv_path)
+    rows = {}
+    if not csv_path.is_file():
+        return rows
+    try:
+        with csv_path.open("r", newline="", encoding="utf-8-sig") as f:
+            for row in csv.DictReader(f):
+                clean = {k.strip(): (v or "").strip() for k, v in row.items() if k}
+                if clean.get("resname") and clean.get("atom_name"):
+                    rows[(clean["resname"], clean["atom_name"])] = clean
+    except (OSError, UnicodeDecodeError, csv.Error):
+        return {}
+    return rows
+
+
+def _row_problems(row):
+    """What is wrong with one atom_info.csv row, as a list of short reasons (empty = usable)."""
+    flag = (row.get("flag") or "").strip().lower()
+    if flag == IGNORE_FLAG:
+        return []
+
+    reasons = []
+    if flag not in ATOM_CSV_FLAGS:
+        reasons.append(f"flag '{row.get('flag', '')}' is not h, t, n or i" if flag else "no flag")
+
+    atom_type = (row.get("atom_type") or "").strip()
+    if not atom_type or atom_type.upper() == UNKNOWN_ATOM_TYPE:
+        reasons.append("atom_type is UNKNOWN")
+
+    radius = (row.get("vdw_radius") or "").strip()
+    if not radius:
+        reasons.append("no vdw_radius")
+    else:
+        try:
+            value = float(radius)
+        except ValueError:
+            reasons.append(f"vdw_radius '{radius}' is not a number")
+        else:
+            if not value > 0:
+                reasons.append(f"vdw_radius {radius} is not above 0")
+    return reasons
+
+
+def atom_csv_problems(csv_path, required_pairs=()):
+    """Rows of atom_info.csv that Step 4 cannot use as they are.
+
+    A row flagged "i" is dropped before Step 2, so only its flag is read.
+    Every other row needs a force-field atom_type (not UNKNOWN), a
+    vdw_radius above 0 (Å), and a flag of h, t or n.
+
+    required_pairs: (resname, atom_name) pairs that must have a row, e.g.
+                    the pairs in the first frame. A missing one is a problem.
+    Returns: list of (resname, atom_name, reason), empty when the file is
+             fine. A file that is missing or cannot be read gives a single
+             entry with resname and atom_name None.
+    """
+    csv_path = Path(csv_path)
+    if not csv_path.is_file():
+        return [(None, None, f"{csv_path} does not exist")]
+    try:
+        with csv_path.open("r", newline="", encoding="utf-8-sig") as f:
+            header = [h.strip() for h in (next(csv.reader(f), None) or [])]
+    except (OSError, UnicodeDecodeError, csv.Error) as exc:
+        return [(None, None, f"{csv_path} cannot be read: {exc}")]
+    missing_columns = [c for c in ATOM_CSV_COLUMNS if c not in header]
+    if missing_columns:
+        return [(None, None, f"{csv_path} has no column(s) {', '.join(missing_columns)}")]
+
+    rows = read_atom_csv_rows(csv_path)
+    problems = []
+    for (resname, atom_name), row in rows.items():
+        for reason in _row_problems(row):
+            problems.append((resname, atom_name, reason))
+    for resname, atom_name in required_pairs:
+        if (resname, atom_name) not in rows:
+            problems.append((resname, atom_name, "is in the PDB but has no row"))
+    return problems
+
+
+def format_atom_csv_problems(problems, limit=30):
+    """One text line per problem row, for the terminal: 'POPC  NC3   atom_type is UNKNOWN; no vdw_radius'."""
+    merged = {}
+    for resname, atom_name, reason in problems:
+        merged.setdefault((resname, atom_name), []).append(reason)
+    lines = []
+    for (resname, atom_name), reasons in merged.items():
+        if resname is None:
+            lines.append("; ".join(reasons))
+        else:
+            lines.append(f"{resname:<6} {atom_name:<6} {'; '.join(reasons)}")
+    if len(lines) > limit:
+        lines = lines[:limit] + [f"... and {len(lines) - limit} more row(s)"]
+    return lines
+
+
+# ==================================================
+# Settings atom_info.csv was built with
+# ==================================================
+# Step 1 records what its output depends on besides the PDB in
+# results/atom_info_settings.json. When Step 1 runs again and the CSV is
+# complete, has no problems, and was built with the same settings and the
+# same force-field files, it is kept as it is instead of being rebuilt, so
+# a CSV the user fixed by hand is not touched.
+
+def atom_csv_settings_path(csv_path):
+    """results/atom_info.csv -> results/atom_info_settings.json"""
+    csv_path = Path(csv_path)
+    return csv_path.with_name(csv_path.stem + "_settings.json")
+
+
+def atom_csv_settings(model, type_folder, radius_folder, neutral_resnames, ignore_resnames):
+    """The settings Step 1's CSV depends on, as a JSON-ready dict.
+
+    The force-field files are recorded by content (one SHA-1 over every file
+    directly inside both folders), so moving or copying LipiDeA does not
+    count as a change, but editing or adding a force-field file does.
+    """
+    digest = hashlib.sha1()
+    for folder in (Path(type_folder), Path(radius_folder)):
+        if not folder.is_dir():
+            continue
+        for p in sorted(folder.iterdir()):
+            if p.is_file():
+                digest.update(p.name.encode("utf-8", "replace"))
+                with p.open("rb") as f:
+                    for chunk in iter(lambda: f.read(1 << 20), b""):
+                        digest.update(chunk)
+    return {
+        "model": str(model).upper().strip(),
+        "neutral": sorted(neutral_resnames or ()),
+        "ignore_resnames": sorted(ignore_resnames or ()),
+        "force_field_sha1": digest.hexdigest(),
+    }
+
+
+def read_atom_csv_settings(csv_path):
+    """The settings saved next to atom_info.csv, or None if there are none."""
+    try:
+        return json.loads(atom_csv_settings_path(csv_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def write_atom_csv_settings(csv_path, settings):
+    atom_csv_settings_path(csv_path).write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
+
 
 def find_default_representative_pdb(input_dir, pattern):
     """Return the first frame PDB matching pattern, sorted, for atom_info.csv.
@@ -904,13 +1535,18 @@ def find_default_representative_pdb(input_dir, pattern):
 def split_multiframe_pdb(multiframe_pdb, output_dir, frame_prefix="frame"):
     """Split one multi-frame PDB into frame_0.pdb, frame_1.pdb, ...
 
-    A bare END line delimits frames; MODEL/ENDMDL wrappers are skipped, not
-    treated as boundaries. This is the convention every other frame-index
-    reader in this module (read_per_frame_xyz_box, _frame_idx_from_split_filename)
-    assumes, so frame_idx stays consistent across the whole pipeline.
+    An END or ENDMDL line (FRAME_END_RECORDS) ends a frame once the frame
+    has ATOM/HETATM records; a marker that comes with no atoms since the
+    previous one is ignored, so ENDMDL followed by END (or END followed by
+    ENDMDL) is one frame. MODEL lines are skipped. This is the convention
+    every other frame-index reader in this module (read_per_frame_xyz_box,
+    _frame_idx_from_split_filename) assumes, so frame_idx stays consistent
+    across the whole pipeline.
 
-    Chunks with no ATOM/HETATM records are dropped (header-only fragments).
-    A final frame with no trailing END is still written.
+    Non-atom lines between two markers (TER, REMARK, CRYST1) are kept for
+    the next frame. A trailing chunk with no atoms (e.g. CONECT records
+    after the last frame) is dropped. A final frame with no end marker is
+    still written.
 
     If a frame's chunk carries no CRYST1 line of its own, the most recent
     CRYST1 seen so far is copied into it -- handles trajectories that store
@@ -964,12 +1600,15 @@ def split_multiframe_pdb(multiframe_pdb, output_dir, frame_prefix="frame"):
             if rec == "CRYST1":
                 last_cryst1 = line
 
-            if rec == "END":
-                write_frame(frame_lines)
-                frame_lines = []
+            if rec in FRAME_END_RECORDS:
+                # write_frame is False when there are no atoms since the last
+                # marker: the second half of an ENDMDL + END pair. Keep the
+                # lines collected so far; they belong to the next frame.
+                if write_frame(frame_lines):
+                    frame_lines = []
                 continue
 
-            if rec in {"MODEL", "ENDMDL"}:
+            if rec == "MODEL":
                 continue
 
             frame_lines.append(line)
@@ -989,6 +1628,22 @@ def split_multiframe_pdb(multiframe_pdb, output_dir, frame_prefix="frame"):
 # geometry that gives Step 3's surface reconstruction real neighbors across
 # the periodic boundary instead of a hard box edge.
 
+
+def _parse_pdb_serial(field):
+
+    """Read a PDB atom serial, tolerating non-decimal overflow formats.
+
+    Systems above 99,999 atoms overflow the 5-column serial field; writers
+    then emit hexadecimal (e.g. '187e0') or '*****'. The serial is renumbered
+    by tile_atoms/cut_center_box_atoms anyway, so any fallback value is safe.
+    """
+    try:
+        return int(field)
+    except ValueError:
+        try:
+            return int(field, 16)
+        except ValueError:
+            return 0
 
 def parse_pdb(path):
     """Parse a PDB file into (box, atoms, other_lines).
@@ -1032,7 +1687,7 @@ def parse_pdb(path):
                 try:
                     atoms.append({
                         "record": line[0:6],
-                        "serial": int(line[6:11]),
+                        "serial": _parse_pdb_serial(line[6:11]),
                         "name": line[12:16],
                         "altLoc": line[16],
                         "resName": line[17:21],
@@ -1247,10 +1902,11 @@ def process_one_pdb(
     keep_tiled=False,
     tiled_dir=None,
     frame_box_xyz=None,
+    ignored_pairs=None,
 ):
     """Tile one frame 3x3 and cut a centered cut_scale-times-original window back out.
-    
-    
+
+
     every step
     below uses the coordinate center of the original atoms as the shared
     center -- never the box lengths alone.
@@ -1258,6 +1914,10 @@ def process_one_pdb(
     frame_box_xyz, when given, is this frame's (Lx, Ly, Lz) from the
     canonical results/box_size.csv (see get_or_build_frame_box_csv). This is
     the box actually used for tiling
+
+    ignored_pairs: (resname, atom_name) pairs flagged "i" in atom_info.csv.
+    They are dropped after the center is taken from all atoms, so the saved
+    frame keeps the same coordinate frame with or without an ignore mask.
 
     Returns: True if the frame had atoms and was written, False if skipped.
     """
@@ -1303,7 +1963,12 @@ def process_one_pdb(
 
     # Preserve the original coordinate frame -- wrapping into 0..L here
     # would move a zero-centered system and break the shared center below.
-    base_atoms = atoms
+    base_atoms, n_ignored = drop_ignored_atoms(atoms, ignored_pairs, res_key="resName", name_key="name")
+    if n_ignored:
+        print(f"[ignore] dropped {n_ignored} atom(s) flagged '{IGNORE_FLAG}' in atom_info.csv")
+    if not base_atoms:
+        print(f"[warn] Every atom is flagged '{IGNORE_FLAG}', skipping.")
+        return False
 
     tiled_atoms = tile_atoms(base_atoms, old_Lx, old_Ly, nx=nx, ny=ny)
     tiled_box = (old_Lx * nx, old_Ly * ny, old_Lz, alpha, beta, gamma)
@@ -1317,7 +1982,7 @@ def process_one_pdb(
             tiled_dir.mkdir(parents=True, exist_ok=True)
             temp_path = tiled_dir / f"{infile.stem}_tiled.pdb"
         else:
-            fd, temp_name = tempfile.mkstemp(suffix=".pdb", prefix="tiled_")
+            fd, temp_name = tempfile.mkstemp(suffix=".pdb", prefix="tiled_", dir=outfile.parent)
             os.close(fd)
             temp_path = Path(temp_name)
 
@@ -1391,7 +2056,8 @@ def _resolve_step2_worker_count(workers, n_jobs):
     return max(1, min(worker_count, max(1, int(n_jobs))))
 
 
-def _process_one_pdb_capture(infile, outfile, cut_scale, nx, ny, keep_tiled, tiled_dir, frame_box_xyz=None):
+def _process_one_pdb_capture(infile, outfile, cut_scale, nx, ny, keep_tiled, tiled_dir, frame_box_xyz=None,
+                             ignored_pairs=None):
     """Run one Step 2 tile/cut job in a worker process, capturing its stdout.
 
     Capturing output here (instead of letting it print directly) keeps the
@@ -1413,6 +2079,7 @@ def _process_one_pdb_capture(infile, outfile, cut_scale, nx, ny, keep_tiled, til
             keep_tiled=keep_tiled,
             tiled_dir=(None if tiled_dir is None else Path(tiled_dir)),
             frame_box_xyz=frame_box_xyz,
+            ignored_pairs=ignored_pairs,
         )
     return infile.name, bool(ok), buf.getvalue()
 
@@ -1430,6 +2097,7 @@ def process_pdb_folder(
     workers=1,
     frame_box_xyz=None,
     frame_prefix="frame",
+    ignored_pairs=None,
 ):
     """Tile and cut every split frame PDB in input_dir, in parallel if workers > 1.
 
@@ -1487,6 +2155,7 @@ def process_pdb_folder(
                 keep_tiled=keep_tiled,
                 tiled_dir=tiled_dir,
                 frame_box_xyz=fbox,
+                ignored_pairs=ignored_pairs,
             )
             if ok:
                 n_ok += 1
@@ -1500,7 +2169,11 @@ def process_pdb_folder(
 
     n_ok = 0
     futures = {}
-    with ProcessPoolExecutor(max_workers=worker_count) as executor:
+    with ProcessPoolExecutor(
+        max_workers=worker_count,
+        initializer=diagnostics.exit_when_parent_dies,
+        initargs=(os.getpid(),),
+    ) as executor:
         for infile, fbox in zip(infiles, frame_boxes):
             outfile = output_dir / f"{infile.stem}.pdb"
             fut = executor.submit(
@@ -1513,6 +2186,7 @@ def process_pdb_folder(
                 keep_tiled,
                 tiled_dir,
                 fbox,
+                ignored_pairs,
             )
             futures[fut] = infile
 

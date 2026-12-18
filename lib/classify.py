@@ -1,4 +1,4 @@
-"""Step 8: layer classification (monolayer / bilayer).
+"""Step 7.2: layer classification (monolayer / bilayer).
 
 A resume-friendly post-processor that reads ONLY existing pipeline outputs
 (Step-3 mesh NPZ for opposite-leaflet centroids, Step-6 pruned cluster NPZ
@@ -11,7 +11,7 @@ not. This is a strict two-way split -- there is no "mixed" middle category.
 Output is one CSV row per cluster plus split PLYs (one file per group per
 leaflet).
 
-triangle_areas below is also imported directly by curvature.py (Step 9) --
+triangle_areas below is also imported directly by curvature.py (Step 7.3) --
 not private to this module despite living here.
 """
 
@@ -25,6 +25,7 @@ import io
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from contextlib import redirect_stdout
 from . import progress
+from . import diagnostics
 
 import numpy as np
 
@@ -57,7 +58,7 @@ def _process_one_layer_frame_side(
     write_ply,
     solid,
 ):
-    """Run Step 8 layer classification for one (frame, leaflet) pair.
+    """Run Step 7.2 layer classification for one (frame, leaflet) pair.
 
     One unit of work for run_step8_layers -- called either directly
     (serial mode) or via _process_one_layer_frame_side_capture (parallel
@@ -77,7 +78,7 @@ def _process_one_layer_frame_side(
     counts = {"monolayer": 0, "bilayer": 0}
 
     if not os.path.exists(mesh_path):
-        print(f"⚠️ Step 8: no mesh NPZ for frame {frame_idx}; skipping {side}.")
+        print(f"⚠️ Step 7.2: no mesh NPZ for frame {frame_idx}; skipping {side}.")
         return frame_idx, side, [], None, float("nan"), counts
 
     verts, tris, clusters = _load_pruned_clusters(pruned_path)
@@ -203,7 +204,7 @@ def triangle_areas(verts, tris):
 def mean_triangle_edge_length(verts, tris):
     """Mean edge length across every triangle in tris, in Angstroms.
 
-    Logged into Step 8's summary text - Dubug tool.
+    Logged into Step 7.2's summary text - Dubug tool.
 
     Returns NaN for an empty triangle array, not zero or an error.
     """
@@ -460,7 +461,7 @@ def run_step8_layers(
     write_ply=True,
     workers=1,
 ):
-    """Per-cluster monolayer/bilayer tagging + split PLYs. Step 8's single entry point.
+    """Per-cluster monolayer/bilayer tagging + split PLYs. Step 7.2's single entry point.
 
     Called from helpers.py's own run_step8_layers(cfg) (a different
     function of the same name in a different module -- accessed there as
@@ -514,7 +515,7 @@ def run_step8_layers(
     progress.set_total(len(jobs))
 
     if n_workers <= 1:
-        print(f"Step 8 layer classification running in serial mode over {len(jobs)} frame/leaflet job(s).")
+        print(f"Step 7.2 layer classification running in serial mode over {len(jobs)} frame/leaflet job(s).")
         for side, pruned_path in jobs:
             frame_idx, side_r, csv_rows, edge_len, thick_used, job_counts = _process_one_layer_frame_side(
                 side, pruned_path, mesh_npz_dir, ply_dir,
@@ -531,10 +532,14 @@ def run_step8_layers(
             progress.tick()
     else:
         print(
-            f"Step 8 layer classification running with {n_workers} worker processes "
+            f"Step 7.2 layer classification running with {n_workers} worker processes "
             f"over {len(jobs)} frame/leaflet job(s)."
         )
-        with ProcessPoolExecutor(max_workers=n_workers) as executor:
+        with ProcessPoolExecutor(
+            max_workers=n_workers,
+            initializer=diagnostics.exit_when_parent_dies,
+            initargs=(os.getpid(),),
+        ) as executor:
             futures = [
                 executor.submit(
                     _process_one_layer_frame_side_capture,
@@ -545,7 +550,7 @@ def run_step8_layers(
             ]
             for fut in as_completed(futures):
                 frame_idx, side_r, csv_rows, edge_len, thick_used, job_counts, text = fut.result()
-                print(f"[worker done] Step 8 frame {frame_idx} ({side_r})")
+                print(f"[worker done] Step 7.2 frame {frame_idx} ({side_r})")
                 if text:
                     print(text, end="" if text.endswith("\n") else "\n")
                 if csv_rows:

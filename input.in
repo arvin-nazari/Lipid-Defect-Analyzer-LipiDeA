@@ -1,11 +1,16 @@
 # ==================================================
 # input.in — LipiDeA full input options
 # ==================================================
+# Before running, check every setting below, the input PDB and the machine
+# (a few seconds; nothing is run):
+#     python main.py input.in --check
 
 # ---------- Global ----------
 verbose: off                    # on:            display detailed output directly in the terminal.
                                 # off (default): display a progress bar for each step and write detailed
                                 #                output to results/run.log.
+                                # Windows users should use on: off (the progress bars) is not
+                                # supported by the Windows terminal.
 
 cpu_workers: 8                  # Number of CPU cores used for parallel processing.
                                 # Default: 4.
@@ -14,18 +19,22 @@ resume_from: 1                  # Step to start from: a <number>. Resumes from t
                                 # Default: 1.
 
 # ---------- Step 1: atom CSV [required unless noted] ----------
-input: input/DAG025.pdb         # Name for a multi-frame PDB file.
+input: PATH-TO-PDB              # Name for a multi-frame PDB file. (REQUIRED)
 neutral: TAG,DAG,TOG,DOG        # Residue names for neutral lipids.
                                 # Enter multiple residue names separated by commas.
                                 # Leave it empty means no neutral lipids selected.
+                                # Water and ion residues listed in main.py's IGNORE_RESNAMES are
+                                # flagged "i" (ignored in every step) automatically. To ignore
+                                # other beads, set their flag to "i" in results/atom_info.csv
+                                # and resume from Step 2.
 custom_ff:                      # Optional custom force field.
                                 # To use a custom force field, create a folder named "FF" and place the
                                 # *.itp files inside the folder.
                                 # Leave it empty to use the default MARTINI 3 force field.
 
 # ---------- Step 3: mesh generation ----------
-res_name: POPC,DOPE,SAPI        # Residues selected for LeafletFinder.
-atom_name: GL2                  # Bead name selected for LeafletFinder to create mesh.
+res_name: POPC,DOPE,SAPI        # Residues selected for LeafletFinder. (REQUIRED)
+atom_name: GL2                  # Bead name selected for LeafletFinder to create mesh. (REQUIRED)
                                 # default: GL2.
 triangle_size: 1.0              # Targeted mean triangle_area for mesh.
                                 # default: 1.0 Å^2.
@@ -39,7 +48,7 @@ triangle_kd_tree: 48            # Number of neighboring triangles for a target b
                                 # default: 48.
 
 # ---------- Step 7.1: fitting / analysis ----------
-output_name_prefix: DAG025      # Output file name for Steps 7.1, 7.2, 7.3.
+output_name_prefix: NAME        # Output file name for Steps 7.1, 7.2, 7.3. (REQUIRED)
 
 fitting: on                     # on (default): fit the packing-defect constant.
                                 # off:          skip.
@@ -94,5 +103,5 @@ curvature_full_mesh: on         # on (default): write full-leaflet curvature hea
 curvature_defect_mesh: on       # on (default): write defect-cluster curvature heatmap PLYs.
                                 # off:          skip PLY writing (CSV is still written).
 
-curvature_frames: 1990-2000     # [optional] Inclusive start-end frame range for PLY writing.
+curvature_frames:               # [optional] Inclusive start-end frame range for PLY writing.
                                 #            Empty = all frames. CSV is always complete.

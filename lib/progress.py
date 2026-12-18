@@ -1,7 +1,7 @@
 """
 Simple terminal progress reporting.
 
-One progress bar at a time, driven by prep.in's ``verbose`` key.
+One progress bar at a time, driven by input.in's ``verbose`` key.
 
 verbose: on   Nothing in this module does anything. 
 verbose: off  The run's file descriptor 1 is pointed at results/run.log, and
@@ -30,6 +30,7 @@ _saved_stdout_fd = None         # dup of the real fd 1, restored by close()
 _saved_showwarning = None
 
 _bar_open = False
+_bar_failed = False             # the step raised; the final line says so
 _bar_label = ""
 _bar_total = None               # None = indeterminate
 _bar_done = 0
@@ -38,6 +39,21 @@ _bar_last_len = 0
 _bar_last_draw = 0.0
 _bar_tty = False
 _bar_width = 80                 # terminal columns, sampled per bar
+
+# Job counts for the current step, kept in both output modes (the bar only
+# exists when verbose is off).
+_count_done = 0
+_count_total = None
+
+# Optional listeners, set by lib/diagnostics.py so the failure report can say
+# which step was running and how far it got. Left as None, nothing changes.
+on_step = None                  # called as on_step(step_number, title)
+on_count = None                 # called as on_count(done, total)
+
+
+def _notify_count():
+    if on_count is not None:
+        on_count(_count_done, _count_total)
 
 
 # ==================================================
@@ -72,7 +88,8 @@ def _bar_line(final=False):
             f"{100.0 * frac:3.0f}%  {elapsed:7.1f}s"
         )
 
-    return f"{_bar_label}  {'done' if final else 'working'}  {elapsed:7.1f}s"
+    state = ("failed" if _bar_failed else "done") if final else "working"
+    return f"{_bar_label}  {state}  {elapsed:7.1f}s"
 
 
 def _draw_bar(final=False, force=False):
@@ -134,6 +151,15 @@ def configure(verbose, log_path=None, capture_stdout=True):
     """
     global _verbose, _log_file, _saved_stdout_fd, _saved_showwarning
 
+    # Line-buffer stdout whenever it is not a terminal (a pipe, or the run log
+    # the Step-3 mesh worker inherits). Python block-buffers it otherwise, and
+    # a process that is killed loses its last 8 kB of output -- exactly the
+    # lines that say what it was doing.
+    try:
+        sys.stdout.reconfigure(line_buffering=True)
+    except Exception:
+        pass
+
     _verbose = bool(verbose)
     if _verbose:
         return
@@ -175,6 +201,14 @@ def close():
             sys.stdout.flush()
         except Exception:
             pass
+        # Compiled libraries (PyMeshLab) print through C's own stdout buffer.
+        # Flush it while fd 1 is still the run log; left alone, it is written
+        # at exit, after fd 1 is the terminal again.
+        try:
+            import ctypes
+            ctypes.CDLL(None).fflush(None)
+        except Exception:
+            pass
         os.dup2(_saved_stdout_fd, 1)
         os.close(_saved_stdout_fd)
         _saved_stdout_fd = None
@@ -203,9 +237,10 @@ def log_stream():
 def _start_bar(label, total):
     """Initialize the bar globals for one step and draw its opening line."""
     global _bar_open, _bar_label, _bar_total, _bar_done, _bar_t0
-    global _bar_last_len, _bar_last_draw, _bar_tty
+    global _bar_last_len, _bar_last_draw, _bar_tty, _bar_failed
 
     _bar_open = True
+    _bar_failed = False
     _bar_label = label
     _bar_total = None if total is None else max(0, int(total))
     _bar_done = 0
@@ -252,12 +287,15 @@ def notice(message):
 def set_total(total):
     """Give the open bar its job count, turning the opening line into a real bar.
     """
-    global _bar_total
+    global _bar_total, _count_total
+
+    _count_total = None if total is None else max(0, int(total))
+    _notify_count()
 
     if not _bar_open:
         return
 
-    _bar_total = None if total is None else max(0, int(total))
+    _bar_total = _count_total
     _draw_bar(force=True)
 
 
@@ -265,7 +303,10 @@ def tick(n=1):
     """Mark n jobs complete and redraw. No-op in verbose mode or with no bar open.
 
     """
-    global _bar_done
+    global _bar_done, _count_done
+
+    _count_done += int(n)
+    _notify_count()
 
     if not _bar_open:
         return
@@ -279,6 +320,13 @@ def step(step_number, title, total=None):
     """Open a progress bar for one pipeline step.
 
     """
+    global _count_done, _count_total, _bar_failed
+
+    _count_done = 0
+    _count_total = None if total is None else max(0, int(total))
+    if on_step is not None:
+        on_step(step_number, title)
+
     if _verbose:
         yield
         return
@@ -286,5 +334,8 @@ def step(step_number, title, total=None):
     _start_bar(f"Step {step_number}: {title}", total)
     try:
         yield
+    except BaseException:
+        _bar_failed = True
+        raise
     finally:
         _stop_bar()

@@ -2,7 +2,7 @@
 Input-file parsing and value coercion.
 
 Every LipiDeA option comes from one plain-text ``key: value`` file, by
-convention ``prep.in``. This module owns reading that file and turning raw
+convention ``input.in``. This module owns reading that file and turning raw
 strings into the booleans, lists, and paths the pipeline steps expect.
 
 """
@@ -32,7 +32,9 @@ def load_input_file(path):
     """
     path = Path(path)
     if not path.exists():
-        raise FileNotFoundError(f"Input/config file not found: {path.resolve()}")
+        raise FileNotFoundError(
+            f"No input file at {path.resolve()}. Run LipiDeA as: python main.py input.in"
+        )
     cfg = {}
 
     with path.open("r", encoding="utf-8", errors="replace") as f:
@@ -52,8 +54,9 @@ def load_input_file(path):
                 key, value = line_no_comment.split("=", 1)
             else:
                 raise ValueError(
-                    f"Bad config line {lineno} in {path}: {raw.rstrip()!r}\n"
-                    "Expected format: key: value or key = value"
+                    f"Line {lineno} of {path.name} is not a setting: {raw.strip()!r}. "
+                    "Write each setting as key: value (e.g. cpu_workers: 4), and start a "
+                    "comment with #."
                 )
 
             key = key.strip().lower()

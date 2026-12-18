@@ -24,6 +24,7 @@ from collections import defaultdict, deque
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from contextlib import redirect_stdout
 from . import progress
+from . import diagnostics
 
 import numpy as np
 try:
@@ -1864,7 +1865,11 @@ def run_periodic_deduplication(
             f"Step 5 deduplication running with {n_workers} worker processes "
             f"over {len(npz_files)} frame(s)."
         )
-        with ProcessPoolExecutor(max_workers=n_workers) as executor:
+        with ProcessPoolExecutor(
+            max_workers=n_workers,
+            initializer=diagnostics.exit_when_parent_dies,
+            initargs=(os.getpid(),),
+        ) as executor:
             futures = [
                 executor.submit(_process_and_save_one_file_capture, npz_path, args)
                 for npz_path in npz_files
@@ -1985,7 +1990,11 @@ def run_pruning(
             f"Step 6 pruning running with {n_workers} worker processes "
             f"over {len(npz_files)} frame(s)."
         )
-        with ProcessPoolExecutor(max_workers=n_workers) as executor:
+        with ProcessPoolExecutor(
+            max_workers=n_workers,
+            initializer=diagnostics.exit_when_parent_dies,
+            initargs=(os.getpid(),),
+        ) as executor:
             futures = [
                 executor.submit(_process_and_save_one_capture, npz_path, args)
                 for npz_path in npz_files

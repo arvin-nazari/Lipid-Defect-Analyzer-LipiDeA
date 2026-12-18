@@ -1,5 +1,5 @@
 """
-Step 9: curvature analysis.
+Step 7.3: curvature analysis.
 
 Single-fit design. The PyMeshLab quadric fit runs EXACTLY ONCE per
 (frame, leaflet), on the Step-3 full-leaflet mesh. Its result is cached to
@@ -45,6 +45,7 @@ import numpy as np
 import pymeshlab
 from .classify import triangle_areas
 from . import progress
+from . import diagnostics
 
 
 # ==================================================
@@ -70,7 +71,7 @@ def frame_index_from_path(path):
 def collect_mesh_npz_files(mesh_npz_dir):
     """Return every Step-3 mesh NPZ, sorted by frame index.
 
-    This is the job driver for Step 9 -- run_step9_curvature builds its
+    This is the job driver for Step 7.3 -- run_step9_curvature builds its
     (frame, side) job list off this list, not off Step 6's pruned NPZs, so
     a frame with no pruned clusters still gets a curvature fit (CSV rows
     are skipped for that frame/leaflet, but the NPZ and heatmap PLY are not).
@@ -97,7 +98,7 @@ def _pruned_path_for(pruned_npz_dir, side, frame_idx):
     """Build the expected Step-6 pruned-NPZ path for one frame/leaflet, or None if it doesn't exist.
 
     Returning None (rather than raising) for a missing file is deliberate:
-    Step 9's job list is driven by the Step-3 mesh, not by what pruned NPZs
+    Step 7.3's job list is driven by the Step-3 mesh, not by what pruned NPZs
     exist, so a frame with no surviving Step-6 clusters is a normal,
     expected case here -- see _process_one_leaflet's handling of a None
     pruned_path.
@@ -161,18 +162,18 @@ def _run_curvature_filter(verts, tris, method, frame_idx=None, side=None):
             o3d.utility.Vector3iVector(repaired_tris),
         )
         if not (m_check.is_edge_manifold() and m_check.is_vertex_manifold()):
-            print(f"⚠️  Step 9: {tag}: still non-manifold after vertex-split repair "
+            print(f"⚠️  Step 7.3: {tag}: still non-manifold after vertex-split repair "
                   f"(likely non-manifold edges) -- skipping curvature fit for this leaflet.")
             return ms, np.empty((0,), dtype=np.float64), np.empty((0, 3), dtype=np.int32), repaired_verts
 
         _, cluster_n_tris, _ = m_check.cluster_connected_triangles()
         if len(cluster_n_tris) > 1:
-            print(f"⚠️  Step 9: {tag}: {len(cluster_n_tris)} disconnected component(s) "
+            print(f"⚠️  Step 7.3: {tag}: {len(cluster_n_tris)} disconnected component(s) "
                   f"after repair (sizes {sorted(cluster_n_tris)}) -- skipping curvature "
                   f"fit for this leaflet rather than risk another hang.")
             return ms, np.empty((0,), dtype=np.float64), np.empty((0, 3), dtype=np.int32), repaired_verts
     else:
-        print("⚠️  Step 9: open3d not available -- non-manifold/disconnected-after-repair "
+        print("⚠️  Step 7.3: open3d not available -- non-manifold/disconnected-after-repair "
               "check is disabled; a pathological mesh could still hang the curvature fit.")
 
     ms.compute_curvature_principal_directions_per_vertex(
@@ -273,7 +274,7 @@ def load_curvature_npz(npz_root, frame_idx, side):
                 "ramp_hi": float(d["ramp_hi"]),
             }
     except Exception as exc:  # corrupt / truncated / stale -> recompute
-        print(f"⚠️  Step 9: ignoring unreadable curvature NPZ {path.name} ({exc}).")
+        print(f"⚠️  Step 7.3: ignoring unreadable curvature NPZ {path.name} ({exc}).")
         return None
 
 
@@ -297,7 +298,7 @@ def _compute_curvature_leaflet(mesh_path, npz_root, frame_idx, side, method):
 
     verts, tris = load_mesh_leaflet(mesh_path, side)
     if verts.size == 0 or tris.size == 0:
-        print(f"⚠️  Step 9: frame {frame_idx} {side}: empty mesh, skipping.")
+        print(f"⚠️  Step 7.3: frame {frame_idx} {side}: empty mesh, skipping.")
         return None
 
     try:
@@ -305,14 +306,14 @@ def _compute_curvature_leaflet(mesh_path, npz_root, frame_idx, side, method):
             verts, tris, method, frame_idx=frame_idx, side=side
         )
     except Exception as exc:
-        print(f"⚠️  Step 9: frame {frame_idx} {side}: repair/curvature filter failed ({exc}); skipping.")
+        print(f"⚠️  Step 7.3: frame {frame_idx} {side}: repair/curvature filter failed ({exc}); skipping.")
         return None
 
     if H_vertex.size == 0:
         # Empty input, OR _run_curvature_filter deliberately skipped the fit
         # (still non-manifold, or disconnected, after repair). Either way,
         # nothing consistent to cache or return.
-        print(f"⚠️  Step 9: frame {frame_idx} {side}: curvature filter returned nothing.")
+        print(f"⚠️  Step 7.3: frame {frame_idx} {side}: curvature filter returned nothing.")
         return None
 
     # H_vertex/face_matrix/vertex_color all came from the SAME final mesh
@@ -497,7 +498,7 @@ def _process_one_leaflet(
     write_defect_ply,
     frame_range,
 ):
-    """Run all of Step 9 for one (frame, leaflet), off a single curvature fit.
+    """Run all of Step 7.3 for one (frame, leaflet), off a single curvature fit.
 
     Main orchestrator. Ties everything together.
 
@@ -523,11 +524,11 @@ def _process_one_leaflet(
     if write_full_mesh_ply and in_range:
         out_ply = Path(full_mesh_root) / side / f"frame_{frame_idx:04d}_curvature_{side}.ply"
         save_curvature_heatmap_ply(out_ply, verts, tris, H_vertex, vertex_color)
-        print(f"Step 9: frame {frame_idx} {side}: full-mesh heatmap -> {out_ply.name}")
+        print(f"Step 7.3: frame {frame_idx} {side}: full-mesh heatmap -> {out_ply.name}")
 
     # ---- Stage 3: defect clusters -------------------------------------------
     if pruned_path is None:
-        print(f"⚠️  Step 9: frame {frame_idx} {side}: no pruned NPZ; curvature NPZ written, no CSV rows.")
+        print(f"⚠️  Step 7.3: frame {frame_idx} {side}: no pruned NPZ; curvature NPZ written, no CSV rows.")
         return frame_idx, side, []
 
     clusters = load_pruned_clusters_only(pruned_path)
@@ -562,7 +563,7 @@ def _process_one_leaflet(
         save_colored_triangle_subset_ply(out_ply, verts, tris, merged, H_vertex, vertex_color)
 
     print(
-        f"Step 9: frame {frame_idx} {side}: {len(clusters)} cluster(s), "
+        f"Step 7.3: frame {frame_idx} {side}: {len(clusters)} cluster(s), "
         f"{len(rows)} classified (H ramp {Hmin:.5f} .. {Hmax:.5f})"
     )
     return frame_idx, side, rows
@@ -588,7 +589,7 @@ def run_step9_curvature(
     write_defect_ply=True,
     frame_range=None,
 ):
-    """Step 9, single-fit. The single entry point, called from helpers.py's run_step9_curvature_cfg.
+    """Step 7.3, single-fit. The single entry point, called from helpers.py's run_step9_curvature_cfg.
 
     Writes:
       <output_dir>/npz/frame_####_curvature_<side>.npz          (always)
@@ -601,7 +602,7 @@ def run_step9_curvature(
              csv_path.
 
     frames_processed AND frames_skipped BOTH COUNT (FRAME, LEAFLET) JOBS,
-    NOT DISTINCT FRAMES -- same counting convention as classify.py's Step 8
+    NOT DISTINCT FRAMES -- same counting convention as classify.py's Step 7.2
     frames_processed. A 100-frame trajectory where both leaflets succeed
     for every frame reports frames_processed=200, not 100. Not renamed
     here to preserve the existing contract with helpers.py's print
@@ -627,7 +628,7 @@ def run_step9_curvature(
             (defects_root / s).mkdir(parents=True, exist_ok=True)
 
     mesh_paths = collect_mesh_npz_files(mesh_npz_dir)
-    print(f"Step 9: found {len(mesh_paths)} mesh NPZ frame(s) in {mesh_npz_dir}")
+    print(f"Step 7.3: found {len(mesh_paths)} mesh NPZ frame(s) in {mesh_npz_dir}")
     if not mesh_paths:
         raise FileNotFoundError(
             f"No mesh NPZ files found in {mesh_npz_dir}. "
@@ -638,7 +639,7 @@ def run_step9_curvature(
     done_jobs = _completed_defect_jobs(csv_path)
     if done_jobs:
         print(
-            f"Step 9: resume -> {len(done_jobs)} (frame, leaflet) job(s) already "
+            f"Step 7.3: resume -> {len(done_jobs)} (frame, leaflet) job(s) already "
             f"recorded in {csv_path.name}, skipping those."
         )
 
@@ -669,7 +670,7 @@ def run_step9_curvature(
         n_workers = max(1, min(int(workers), len(jobs))) if jobs else 1
 
         if n_workers <= 1:
-            print(f"Step 9 running in serial mode over {len(jobs)} (frame, leaflet) job(s).")
+            print(f"Step 7.3 running in serial mode over {len(jobs)} (frame, leaflet) job(s).")
             for i, (mesh_path, pruned_path, frame_idx, side) in enumerate(jobs, start=1):
                 fr, sd, rows = _process_one_leaflet(
                     mesh_path, pruned_path, frame_idx, side,
@@ -679,16 +680,18 @@ def run_step9_curvature(
                 _write_defects_rows(csv_file, csv_writer, rows)
                 n_done += 1
                 n_rows += len(rows)
-                print(f"Step 9: [serial {i}/{len(jobs)}] frame {fr} {sd} done (+{len(rows)} rows)")
+                print(f"Step 7.3: [serial {i}/{len(jobs)}] frame {fr} {sd} done (+{len(rows)} rows)")
                 progress.tick()
         else:
             print(
-                f"Step 9 running with {n_workers} worker processes over "
+                f"Step 7.3 running with {n_workers} worker processes over "
                 f"{len(jobs)} (frame, leaflet) job(s)."
             )
             with ProcessPoolExecutor(
                 max_workers=n_workers,
                 mp_context=mp.get_context("spawn"),
+                initializer=diagnostics.exit_when_parent_dies,
+                initargs=(os.getpid(),),
             ) as executor:
                 futures = [
                     executor.submit(
@@ -699,7 +702,7 @@ def run_step9_curvature(
                     )
                     for (mesh_path, pruned_path, frame_idx, side) in jobs
                 ]
-                print(f"Step 9: submitted {len(futures)} job(s) to the process pool")
+                print(f"Step 7.3: submitted {len(futures)} job(s) to the process pool")
                 for k, fut in enumerate(as_completed(futures), start=1):
                     fr, sd, rows, text = fut.result()
                     # Parent is the only CSV writer: append + flush + fsync the
@@ -707,7 +710,7 @@ def run_step9_curvature(
                     _write_defects_rows(csv_file, csv_writer, rows)
                     n_done += 1
                     n_rows += len(rows)
-                    print(f"[worker done] Step 9 frame {fr} {sd} ({k}/{len(futures)} complete)")
+                    print(f"[worker done] Step 7.3 frame {fr} {sd} ({k}/{len(futures)} complete)")
                     if text:
                         print(text, end="" if text.endswith("\n") else "\n")
                     progress.tick()
@@ -715,7 +718,7 @@ def run_step9_curvature(
         csv_file.close()
 
     print(
-        f"Step 9: done. jobs_processed={n_done} jobs_skipped(resume)={n_skipped} "
+        f"Step 7.3: done. jobs_processed={n_done} jobs_skipped(resume)={n_skipped} "
         f"new_rows={n_rows}"
     )
     return {

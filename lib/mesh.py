@@ -38,7 +38,7 @@ def leaflet_positions_from_pdb(pdb_path, select, cutoff=15.0, pbc=False):
     """Split one PDB frame into upper/lower leaflet bead positions via LeafletFinder.
 
     select is an MDAnalysis atom-selection string (built by helpers.py's
-    build_leaflet_select from the user's res_name/atom_name in prep.in) that
+    build_leaflet_select from the user's res_name/atom_name in input.in) that
     should match one representative bead per lipid -- LeafletFinder clusters
     on that selection alone, then every atom in the two largest resulting
     connected components is returned as one leaflet.
@@ -64,7 +64,11 @@ def leaflet_positions_from_pdb(pdb_path, select, cutoff=15.0, pbc=False):
     ag = u.select_atoms(select)
     print(f"[LeafletFinder] {os.path.basename(pdb_path)}: selected {len(ag)} atoms with: {select}")
     if len(ag) == 0:
-        raise RuntimeError(f"Selection matched 0 atoms in {pdb_path}: '{select}'")
+        raise RuntimeError(
+            f"res_name/atom_name select no atoms in {os.path.basename(pdb_path)} "
+            f"(selection: {select}). Check that res_name lists lipid residues of this "
+            "system and that atom_name is one of their beads (e.g. GL2 or PO4)."
+        )
 
     L = LeafletFinder(u, select=select, cutoff=cutoff, pbc=pbc)
     groups = L.groups()  # list of AtomGroups (connected components)
@@ -72,8 +76,11 @@ def leaflet_positions_from_pdb(pdb_path, select, cutoff=15.0, pbc=False):
     if len(groups) < 2:
         sizes = [len(g) for g in groups]
         raise RuntimeError(
-            f"LeafletFinder found <2 components for {pdb_path}. "
-            f"Got sizes={sizes}. Selection='{select}'. Try adjusting cutoff/selection."
+            f"Could not find two leaflets in {os.path.basename(pdb_path)}: the selected atoms "
+            f"form {len(groups)} group(s) of sizes {sizes} (selection: {select}). Check that "
+            "res_name and atom_name pick one bead per lipid in both leaflets, and that the "
+            "membrane is whole in this frame (a wrapped trajectory, see 'Writing the PDB' in "
+            "0README.md)."
         )
 
     # Take the two largest components as the two leaflets.
@@ -545,7 +552,7 @@ def triangle_area_to_edge_length(target_triangle_area):
     """Convert a target triangle area (Å^2) to edge length (Å) for near-equilateral triangles.
 
     PyMeshLab's isotropic remeshing asks for a target edge length, while
-    prep.in's triangle_size option is easier to reason about as an area.
+    input.in's triangle_size option is easier to reason about as an area.
     For an equilateral triangle: A = sqrt(3)/4 * edge^2, inverted here.
     """
     area = float(target_triangle_area)
